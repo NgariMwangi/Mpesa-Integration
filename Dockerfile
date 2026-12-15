@@ -1,4 +1,4 @@
-FROM tiangolo/uwsgi-nginx-flask:python3.12
+FROM python:3.12
 
 WORKDIR /code
 
@@ -12,5 +12,4 @@ RUN pip install -r /code/requirements.txt
 COPY . /code
 
 ENV PYTHONPATH=/code
-RUN pip install "fastapi[standard]"
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

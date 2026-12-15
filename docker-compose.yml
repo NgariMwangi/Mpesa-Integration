@@ -1,7 +1,5 @@
-version: '3'
 services:
   fastapi-app:
-    image: python:3.12
     build:
       context: .
       dockerfile: Dockerfile
