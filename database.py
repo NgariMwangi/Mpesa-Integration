@@ -1,6 +1,8 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime
 from datetime import datetime
-from main import Base
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
 
 class StkPushTransaction(Base):
     __tablename__ = "stk_push_transactions"

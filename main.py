@@ -1,31 +1,34 @@
-from fastapi import FastAPI, HTTPException, Request, requests, Depends
-from schema import STKResponse, STKPushPayload, MpesacallbackResponse, RegisterUrlPayload
-from utils import *
-from sqlalchemy import  create_engine
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from datetime import datetime
-from sqlalchemy.orm import Session
-import pytz, json
+import logging
+import os
+import secrets
+from datetime import datetime, timezone
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
+from sqlalchemy.orm import Session, sessionmaker
+
+from database import Base, StkPushTransaction, Transaction
 from query import query_transaction_status
-from typing import List, Dict
-# Base class for SQLAlchemy models
-Base = declarative_base()
+from schema import STKPushPayload
+from utils import authenticator, base_url, callback_url, generate_password, get_timestamp, request_json, required_setting
 
-from database import StkPushTransaction, Transaction
-# DATABASE_URL="sqlite:///./stk_push.db"
-# SQLite database URL
-DATABASE_URL = "postgresql://postgres:#Deno0707@69.197.187.23:5432/tech_tutor_mpesa"
-
-# Create the SQLite engine
-engine = create_engine(DATABASE_URL)
-
-# Create a sessionmaker
+load_dotenv()
+logger = logging.getLogger(__name__)
+database_url = os.getenv("DATABASE_URL")
+if not database_url and os.getenv("DATABASE_HOST"):
+    database_url = URL.create("postgresql+psycopg2", username=os.environ["DATABASE_USER"],
+        password=os.environ["DATABASE_PASSWORD"], host=os.environ["DATABASE_HOST"],
+        port=int(os.getenv("DATABASE_PORT", "5432")), database=os.environ["DATABASE_NAME"])
+if not database_url:
+    database_url = "sqlite:///./stk_push.db"
+is_sqlite = str(database_url).startswith("sqlite")
+engine = create_engine(database_url, connect_args={"check_same_thread": False} if is_sqlite else {})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-# Create the database tables
 Base.metadata.create_all(bind=engine)
-# Dependency to get the database session
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -34,262 +37,146 @@ def get_db():
         db.close()
 
 
-app = FastAPI()
-@app.post("/stkpush")
+def require_api_key(x_api_key: str = Header(default="")):
+    configured = required_setting("API_KEY")
+    if not secrets.compare_digest(x_api_key, configured):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+app = FastAPI(title="M-Pesa Integration")
+
+
+@app.post("/stkpush", dependencies=[Depends(require_api_key)])
 def stk_push(payload: STKPushPayload, db: Session = Depends(get_db)):
-    
-    phone_number = payload.phoneNumber
-    account_number = payload.accountNumber
-    amount = payload.amount
-    token=authenticator()
-    header = {'Content-Type': 'application/json', 'Authorization': 'Bearer %s' % token}
-    print(header)
-    url = base_url + 'mpesa/stkpush/v1/processrequest'
+    shortcode = required_setting("BUSINESS_SHORTCODE")
+    timestamp = get_timestamp()
     body = {
-        "BusinessShortCode": business_short_code,
-        "Password": generate_password(),
-        "Timestamp": get_timestamp(),
+        "BusinessShortCode": shortcode,
+        "Password": generate_password(timestamp),
+        "Timestamp": timestamp,
         "TransactionType": "CustomerPayBillOnline",
-        "Amount": amount,
-        "PartyA": phone_number,
-        "PartyB": business_short_code,
-        "PhoneNumber": phone_number,
-        "CallBackURL": "https://techtutor.co.ke/callbackurl",
-        "AccountReference": account_number,
-        "TransactionDesc": "Edwin is shouting at us"
+        "Amount": payload.amount,
+        "PartyA": payload.phoneNumber,
+        "PartyB": shortcode,
+        "PhoneNumber": payload.phoneNumber,
+        "CallBackURL": callback_url("CALLBACK_URL"),
+        "AccountReference": payload.accountNumber,
+        "TransactionDesc": payload.transactionDescription or "Payment",
     }
-    r=requests.post(url, json=body, headers=header).json()
-    print(r)
-    if "MerchantRequestID" not in r:
-        raise HTTPException(
-            status_code=400, detail="Invalid STK Push response: Missing MerchantRequestID"
-        )
-        # Create and save the transaction
-    transaction = StkPushTransaction(
-        merchant_request_id=r["MerchantRequestID"],
-        checkout_request_id=r["CheckoutRequestID"],
-        phone_number=phone_number,
-        amount=amount,
-        account_reference=account_number
-    )
+    data = request_json("POST", base_url + "mpesa/stkpush/v1/processrequest",
+                        headers={"Authorization": f"Bearer {authenticator()}"}, json=body)
+    if not data.get("MerchantRequestID") or not data.get("CheckoutRequestID"):
+        raise HTTPException(status_code=502, detail="Invalid M-Pesa STK response")
+    transaction = StkPushTransaction(merchant_request_id=data["MerchantRequestID"],
+        checkout_request_id=data["CheckoutRequestID"], phone_number=payload.phoneNumber,
+        amount=payload.amount, account_reference=payload.accountNumber)
     db.add(transaction)
     db.commit()
-    db.refresh(transaction)
-    return r
-
-
+    return data
 
 
 @app.post("/callbackurl")
 async def mpesa_callback(request: Request, db: Session = Depends(get_db)):
-    """
-    Endpoint to handle the M-Pesa STK Push callback without schema restrictions.
-    """
-    # Parse the incoming JSON payload
-    callback_data = await request.json()
-    callback_data=callback_data["Body"]["stkCallback"]
-        # Query the database for the existing record
-    transaction = (
-        db.query(StkPushTransaction).filter(StkPushTransaction.merchant_request_id == callback_data["MerchantRequestID"], StkPushTransaction.checkout_request_id == callback_data["CheckoutRequestID"]).first())
-
+    try:
+        callback = (await request.json())["Body"]["stkCallback"]
+        merchant_id = callback["MerchantRequestID"]
+        checkout_id = callback["CheckoutRequestID"]
+        result_code = callback["ResultCode"]
+        result_desc = callback["ResultDesc"]
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid STK callback")
+    transaction = db.query(StkPushTransaction).filter_by(merchant_request_id=merchant_id, checkout_request_id=checkout_id).first()
     if not transaction:
         raise HTTPException(status_code=404, detail="Transaction not found")
-    print(callback_data)
-    transaction.status="Done"
-    transaction.result_code=callback_data["ResultCode"]
-    transaction.result_desc=callback_data["ResultDesc"]
-    # Set the timezone to East Africa Time (Kenya)
-    kenya_timezone = pytz.timezone("Africa/Nairobi")
-
-    # Get the current time in UTC and convert to Kenyan time
-    kenya_time = datetime.now(pytz.utc).astimezone(kenya_timezone)
-    transaction.updated_at = kenya_time
-        # Commit the changes to the database
+    transaction.status = "Success" if result_code == 0 else "Failed"
+    transaction.result_code = result_code
+    transaction.result_desc = result_desc
+    transaction.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
-
-    # Refresh the session to reflect the updates
-    db.refresh(transaction)
-
-    
-    if callback_data.get("ResultCode") == 0:
-        # Payment was successful
-        print(f"Payment Successful: {callback_data.get('Amount')} paid by {callback_data.get('PhoneNumber')}")
-        # Update your database with payment details, etc.
-    else:
-        # Payment failed or was canceled
-        print(f"Payment Failed: {callback_data.get('ResultDesc')}")
-    
-    # Respond to the M-Pesa API that you received the callback
-    return {"status": "success", "message": "Callback received successfully"}
-  
-@app.post("/mpesa/c2b/registerurl",
-    tags=['C2B'],
-    description="Register validation and confirmation URLs on M-Pesa",
-    summary="Register validation and confirmation URLs on M-Pesa"
-    )
-async def regiser_url(payload: RegisterUrlPayload):
-    print(payload)
-    print(type(payload))
-    
-    token=authenticator()
-    payload={
-         "ShortCode": "4149503",
-   "ResponseType":"Completed",
-   "ConfirmationURL":"https://m-pesa.techtutor.co.ke/confirmationurl",
-   "ValidationURL":"https://m-pesa.techtutor.co.ke/validationurl"
-    }
-    header = {'Content-Type': 'application/json', 'Authorization': 'Bearer %s' % token}
-    print(header)
-    r = requests.post(
-        "https://api.safaricom.co.ke/mpesa/c2b/v2/registerurl",
-        json=payload,
-        headers=header
-    ).json()
-
-    return r
-
-@app.post("/validationurl", 
-    tags=['C2B'],)
-async def validation_url(request: Request):
-    body = await request.json()
-    print(f'validation: {body}')
-    with open('ValidateResponse.json', 'a') as outfile:
-        json.dump(body, outfile)
-
-    # in the mean time, accept all monies by returning 'ResultCode' of 0
-
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
-@app.post('/confirmationurl',
-    tags=['C2B'],)
+
+@app.post("/mpesa/c2b/registerurl", dependencies=[Depends(require_api_key)], tags=["C2B"])
+def register_url():
+    body = {"ShortCode": required_setting("BUSINESS_SHORTCODE"), "ResponseType": "Completed",
+            "ConfirmationURL": callback_url("CONFIRMATION_URL"), "ValidationURL": callback_url("VALIDATION_URL")}
+    return request_json("POST", base_url + "mpesa/c2b/v2/registerurl",
+                        headers={"Authorization": f"Bearer {authenticator()}"}, json=body)
+
+
+@app.post("/validationurl", tags=["C2B"])
+async def validation_url(request: Request):
+    await request.json()
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+
+@app.post("/confirmationurl", tags=["C2B"])
 async def confirmation_url(request: Request, db: Session = Depends(get_db)):
-    body = await request.json()
-    print(f'confirmation: {body}')
-    with open('ConfirmationResponse.json', 'a') as outfile:
-        json.dump(body, outfile)
     try:
-        trans_amount=float(body['TransAmount'])
-        transaction = Transaction(
-        transaction_number=body['TransID'],
-        trans_amount=trans_amount,
-        first_name=body['FirstName'],
-        trans_time=body['TransTime'],
-        account_reference=body['BillRefNumber']
-    )
-        db.add(transaction)
+        body = await request.json()
+        trans_id = body["TransID"]
+        amount = float(body["TransAmount"])
+        trans_time = body["TransTime"]
+        reference = body["BillRefNumber"]
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid confirmation")
+    existing = db.query(Transaction).filter_by(transaction_number=trans_id).first()
+    if not existing:
+        db.add(Transaction(transaction_number=trans_id, trans_amount=amount, first_name=body.get("FirstName") or "",
+                           trans_time=str(trans_time), account_reference=reference))
         db.commit()
-        db.refresh(transaction)
-    except Exception as e:
-        print(f"Error when storing paybill trans in db: {e}")
+        if os.getenv("QUERY_C2B_STATUS", "false").lower() == "true":
+            try:
+                query_transaction_status(trans_id)
+            except Exception:
+                logger.exception("Transaction status query failed")
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+
+@app.post("/resulturl", tags=["C2B"])
+async def result_url(request: Request, db: Session = Depends(get_db)):
     try:
-     print(f"trans id when calling quering endpoint: {body['TransID']}")
-     query_transaction_status(body['TransID'])
-    except Exception as e:
-        print(f"Error when quering transaction by transaction id: {e}")
+        result = (await request.json())["Result"]
+        if result["ResultCode"] == 0:
+            values = {item["Key"]: item.get("Value") for item in result["ResultParameters"]["ResultParameter"]}
+            transaction = db.query(Transaction).filter_by(transaction_number=values.get("ReceiptNo")).first()
+            party = values.get("DebitPartyName") or ""
+            if transaction and " - " in party:
+                transaction.phone_number, transaction.full_name = party.split(" - ", 1)
+                db.commit()
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid transaction status callback")
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
-    # in the mean time, accept all monies by returning 'ResultCode' of 0
 
-    return {"ResultCode": 0, "ResultDesc": "Accepted" }
-@app.post('/resulturl',
-    tags=['C2B'],)
-async def result_url(request: Request,  db: Session = Depends(get_db)):
-    body = await request.json()
-    print(f'result: {body}')
-    with open('ConfirmationResponse.json', 'a') as outfile:
-        json.dump(body, outfile)
-    if body["Result"]["ResultCode"]==0:
-        x=body["Result"]["ResultParameters"]["ResultParameter"]
-        y={}
-        for i in x:
-            if i["Key"]=='ReceiptNo':
-                y=i
-                break
-        Transaction_id=y["Value"]
-
-        transaction = (db.query(Transaction).filter(Transaction.transaction_number == Transaction_id).first())
-        if transaction:
-            
-            dict={}
-            for i in x:
-                if i["Key"]=='DebitPartyName':
-                    dict=i
-                    break
-            value=dict["Value"]
-            phone_number, fullname = value.split(' - ', 1)
-            transaction.phone_number=phone_number
-            transaction.full_name=fullname
-            # Commit the changes to the database
-            db.commit()
-
-            # Refresh the session to reflect the updates
-            db.refresh(transaction)
-            print("fullname and phone number updated correctly")
-        else:
-            print(f'Transaction with transaction id {Transaction_id} not found in the database')
-        # in the mean time, accept all monies by returning 'ResultCode' of 0
-    else:
-        print(f"Wrong response from query transaction callback url received: {body}")
-    return {"ResultCode": 0, "ResultDesc": "Accepted" }
-@app.post('/timeouturl',
-    tags=['C2B'],)
+@app.post("/timeouturl", tags=["C2B"])
 async def timeout_url(request: Request):
-    body = await request.json()
-    print(f'timeout: {body}')
-    with open('ConfirmationResponse.json', 'a') as outfile:
-        json.dump(body, outfile)
-
-    # in the mean time, accept all monies by returning 'ResultCode' of 0
-
-    return {"ResultCode": 0, "ResultDesc": "Accepted" }
+    await request.json()
+    logger.warning("M-Pesa transaction status query timed out")
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
-@app.get("/transactions/{account_reference}", response_model=Dict[str, List[Dict]])
+def transaction_data(db, account_reference=None):
+    c2b = db.query(Transaction)
+    stk = db.query(StkPushTransaction)
+    if account_reference is not None:
+        c2b = c2b.filter_by(account_reference=account_reference)
+        stk = stk.filter_by(account_reference=account_reference)
+    return {"transactions": [{"id": t.id, "account_reference": t.account_reference,
+            "transaction_number": t.transaction_number, "trans_amount": t.trans_amount,
+            "first_name": t.first_name, "phone_number": t.phone_number,
+            "trans_time": t.trans_time, "full_name": t.full_name} for t in c2b.all()],
+            "stk_push_transactions": [{"id": t.id, "account_reference": t.account_reference,
+            "merchant_request_id": t.merchant_request_id, "checkout_request_id": t.checkout_request_id,
+            "phone_number": t.phone_number, "amount": t.amount, "status": t.status,
+            "result_code": t.result_code, "result_desc": t.result_desc} for t in stk.all()]}
+
+
+@app.get("/transactions/{account_reference}", dependencies=[Depends(require_api_key)])
 def get_transactions_by_account_reference(account_reference: str, db: Session = Depends(get_db)):
-    """
-    Get records from both StkPushTransaction and Transaction tables with the same account_reference.
-    """
-    # Query the `StkPushTransaction` table
-    stk_push_transactions = db.query(StkPushTransaction).filter(StkPushTransaction.account_reference == account_reference).all()
-    
-    # Query the `Transaction` table
-    transactions = db.query(Transaction).filter(Transaction.account_reference == account_reference).all()
-    
-    # Return the data in a structured format
-    return {
-        "transactions": [
-            {
-                "id": txn.id,
-                "account_reference": txn.account_reference,
-                "transaction_number": txn.transaction_number,
-                "trans_amount": txn.trans_amount,
-                "first_name": txn.first_name,
-                "phone_number": txn.phone_number,
-                "trans_time": txn.trans_time,
-                "full_name": txn.full_name,
-            }
-            for txn in transactions
-        ]
-    }
+    return transaction_data(db, account_reference)
 
 
-@app.get("/all", response_model=Dict[str, List[Dict]])
+@app.get("/all", dependencies=[Depends(require_api_key)])
 def get_transactions_all(db: Session = Depends(get_db)):
-    transactions = db.query(Transaction).all()
-    print("hello")
-    print(transactions)
-    # Return the data in a structured format
-    return {
-        "transactions": [
-            {
-                "id": txn.id,
-                "account_reference": txn.account_reference,
-                "transaction_number": txn.transaction_number,
-                "trans_amount": txn.trans_amount,
-                "first_name": txn.first_name,
-                "phone_number": txn.phone_number,
-                "trans_time": txn.trans_time,
-                "full_name": txn.full_name,
-            }
-            for txn in transactions
-        ]
-    }
+    return transaction_data(db)

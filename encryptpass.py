@@ -33,7 +33,12 @@ def generate_security_credentials(password: str, public_key_path: str) -> str:
     except Exception as e:
         raise ValueError(f"Failed to generate security credentials: {e}")
 
-# Example usage:
-password = "#DennisMwangi0707"
-public_key_path = "public_key.pem"
-print(generate_security_credentials(password, public_key_path))
+if __name__ == "__main__":
+    import argparse
+    import getpass
+
+    parser = argparse.ArgumentParser(description="Generate an M-Pesa security credential")
+    parser.add_argument("public_key_path", help="PEM public key path")
+    args = parser.parse_args()
+    password = getpass.getpass("Initiator password: ")
+    print(generate_security_credentials(password, args.public_key_path))
