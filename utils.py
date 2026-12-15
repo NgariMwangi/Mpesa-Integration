@@ -33,7 +33,7 @@ passkey = '3a8e9c76220c3cb5519b02ed452f6c6bb03998ddfdab1b97b53a07d50478bb69'
 
 def authenticator():
     r = requests.get(base_url+'oauth/v1/generate?grant_type=client_credentials', auth=HTTPBasicAuth(consumer_key, consumer_secret))
-
+    
     # since r.json() returns a dictionary (something like ), we use the access_token key to get the token
     return r.json()['access_token']
 
