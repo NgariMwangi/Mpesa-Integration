@@ -1,5 +1,7 @@
 import base64
 import os
+import logging
+import re
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -9,6 +11,7 @@ from fastapi import HTTPException
 from requests.auth import HTTPBasicAuth
 
 load_dotenv()
+logger = logging.getLogger("uvicorn.error")
 base_url = os.getenv("BASE_URL", "https://sandbox.safaricom.co.ke").rstrip("/") + "/"
 business_short_code = os.getenv("BUSINESS_SHORTCODE", "")
 
@@ -29,21 +32,55 @@ def callback_url(name):
 
 
 def request_json(method, url, **kwargs):
+    path = urlparse(url).path
+    stages = {"/oauth/v1/generate": "authentication", "/mpesa/stkpush/v1/processrequest": "STK push",
+              "/mpesa/c2b/v2/registerurl": "C2B URL registration",
+              "/mpesa/transactionstatus/v1/query": "transaction status query"}
+    stage = stages.get(path, "M-Pesa request")
+    host = urlparse(url).hostname or "unknown"
     try:
         response = requests.request(method, url, timeout=15, **kwargs)
-        response.raise_for_status()
+    except requests.Timeout as exc:
+        logger.error("M-Pesa %s timed out connecting to %s", stage, host)
+        raise HTTPException(status_code=502, detail=f"M-Pesa {stage} timed out; check server connectivity") from exc
+    except requests.ConnectionError as exc:
+        logger.error("M-Pesa %s connection failed to %s (%s)", stage, host, type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"M-Pesa {stage} connection failed; check server connectivity") from exc
+    except requests.RequestException as exc:
+        logger.error("M-Pesa %s request failed (%s)", stage, type(exc).__name__)
+        raise HTTPException(status_code=502, detail=f"M-Pesa {stage} request failed") from exc
+
+    if not response.ok:
+        # Only accept a short, restricted error code. Never log response bodies or request data.
+        code = None
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                value = payload.get("errorCode") or payload.get("error_code")
+                if value is not None and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", str(value)):
+                    code = str(value)
+        except ValueError:
+            pass
+        logger.error("M-Pesa %s rejected by %s: HTTP %s, error code %s", stage, host, response.status_code, code or "unavailable")
+        detail = f"M-Pesa {stage} returned HTTP {response.status_code}"
+        if code:
+            detail += f" (error code {code})"
+        raise HTTPException(status_code=502, detail=detail)
+    try:
         data = response.json()
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object")
-        return data
-    except (requests.RequestException, ValueError) as exc:
-        raise HTTPException(status_code=502, detail="M-Pesa request failed") from exc
+    except ValueError as exc:
+        logger.error("M-Pesa %s returned an invalid JSON response (HTTP %s)", stage, response.status_code)
+        raise HTTPException(status_code=502, detail=f"M-Pesa {stage} returned an invalid response") from exc
+    return data
 
 
 def authenticator():
     data = request_json("GET", base_url + "oauth/v1/generate?grant_type=client_credentials",
                         auth=HTTPBasicAuth(required_setting("CONSUMER_KEY"), required_setting("CONSUMER_SECRET")))
     if not data.get("access_token"):
+        logger.error("M-Pesa authentication response did not contain an access token")
         raise HTTPException(status_code=502, detail="M-Pesa returned no access token")
     return data["access_token"]
 
