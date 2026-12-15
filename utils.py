@@ -50,10 +50,6 @@ def request_json(method, url, **kwargs):
         logger.error("M-Pesa %s request failed (%s)", stage, type(exc).__name__)
         raise HTTPException(status_code=502, detail=f"M-Pesa {stage} request failed") from exc
 
-    if os.getenv("DEBUG_MPESA_ERRORS", "false").lower() == "true":
-        logger.warning("M-Pesa %s full response (HTTP %s; may contain sensitive information): %s",
-                       stage, response.status_code, response.text or "<empty response body>")
-
     if not response.ok:
         # Only accept a short, restricted error code. Never log response bodies or request data.
         code = None

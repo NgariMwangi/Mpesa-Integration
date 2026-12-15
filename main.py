@@ -46,16 +46,6 @@ def require_api_key(x_api_key: str = Header(default="")):
 app = FastAPI(title="M-Pesa Integration")
 
 
-@app.on_event("startup")
-def temporary_log_mpesa_configuration():
-    if os.getenv("DEBUG_LOG_MPESA_CREDENTIALS", "false").lower() == "true":
-        logger = logging.getLogger("uvicorn.error")
-        logger.warning("TEMPORARY DEBUG: M-Pesa credentials will appear in logs. Disable immediately after checking.")
-        for name in ("BASE_URL", "CONSUMER_KEY", "CONSUMER_SECRET", "BUSINESS_SHORTCODE", "PASS_KEY", "CALLBACK_URL"):
-            logger.warning("M-Pesa configuration %s=%s", name, os.getenv(name, "<not set>"))
-
-
-
 @app.post("/stkpush", dependencies=[Depends(require_api_key)])
 def stk_push(payload: STKPushPayload, db: Session = Depends(get_db)):
     shortcode = required_setting("BUSINESS_SHORTCODE")
