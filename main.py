@@ -131,9 +131,14 @@ async def confirmation_url(request: Request, db: Session = Depends(get_db)):
         reference = body["BillRefNumber"]
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid confirmation")
+    name_parts = [str(body.get(field) or "").strip() for field in ("FirstName", "MiddleName", "LastName")]
+    name_parts = [part for part in name_parts if part]
+    full_name = " ".join(name_parts) if len(name_parts) > 1 else None
+    phone = str(body.get("MSISDN") or "").strip() or None
     existing = db.query(Transaction).filter_by(transaction_number=trans_id).first()
     if not existing:
-        db.add(Transaction(transaction_number=trans_id, trans_amount=amount, first_name=body.get("FirstName") or "",
+        db.add(Transaction(transaction_number=trans_id, trans_amount=amount, first_name=str(body.get("FirstName") or "").strip(),
+                           full_name=full_name, phone_number=phone,
                            trans_time=str(trans_time), account_reference=reference))
         db.commit()
         if os.getenv("QUERY_C2B_STATUS", "false").lower() == "true":
@@ -141,6 +146,13 @@ async def confirmation_url(request: Request, db: Session = Depends(get_db)):
                 query_transaction_status(trans_id)
             except Exception:
                 logger.exception("Transaction status query failed")
+    else:
+        # A repeated confirmation can fill in missing details without overwriting enriched data.
+        if not existing.full_name and full_name:
+            existing.full_name = full_name
+        if not existing.phone_number and phone:
+            existing.phone_number = phone
+        db.commit()
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
@@ -153,8 +165,16 @@ async def result_url(request: Request, db: Session = Depends(get_db)):
             transaction = db.query(Transaction).filter_by(transaction_number=values.get("ReceiptNo")).first()
             party = values.get("DebitPartyName") or ""
             if transaction and " - " in party:
-                transaction.phone_number, transaction.full_name = party.split(" - ", 1)
+                phone, name = (part.strip() for part in party.split(" - ", 1))
+                if phone:
+                    transaction.phone_number = phone
+                if name:
+                    transaction.full_name = name
                 db.commit()
+            elif not transaction:
+                logger.warning("M-Pesa status result did not match a stored C2B transaction")
+            else:
+                logger.warning("M-Pesa status result did not include a usable debit party name")
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid transaction status callback")
     return {"ResultCode": 0, "ResultDesc": "Accepted"}

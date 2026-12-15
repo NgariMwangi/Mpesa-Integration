@@ -54,6 +54,28 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.client.post('/confirmationurl', json=body).status_code, 200)
         self.assertEqual(len(self.client.get('/transactions/ref', headers=self.headers).json()['transactions']), 1)
 
+    @patch.dict(os.environ, {"QUERY_C2B_STATUS": "false"})
+    def test_confirmation_captures_available_name_and_phone(self):
+        body = {"TransID": "name-test", "TransAmount": "20", "TransTime": "20260101000000", "BillRefNumber": "ref", "FirstName": "Jane", "MiddleName": "A", "LastName": "Doe", "MSISDN": "254700000000"}
+        self.assertEqual(self.client.post('/confirmationurl', json=body).status_code, 200)
+        transaction = self.client.get('/transactions/ref', headers=self.headers).json()['transactions'][0]
+        self.assertEqual(transaction['full_name'], 'Jane A Doe')
+        self.assertEqual(transaction['phone_number'], '254700000000')
+
+    @patch.dict(os.environ, {"QUERY_C2B_STATUS": "true"})
+    @patch('main.query_transaction_status')
+    def test_status_result_updates_name(self, query):
+        body = {"TransID": "receipt", "TransAmount": "20", "TransTime": "20260101000000", "BillRefNumber": "ref", "FirstName": "Jane"}
+        self.assertEqual(self.client.post('/confirmationurl', json=body).status_code, 200)
+        query.assert_called_once_with('receipt')
+        result = {"Result": {"ResultCode": 0, "ResultParameters": {"ResultParameter": [
+            {"Key": "ReceiptNo", "Value": "receipt"},
+            {"Key": "DebitPartyName", "Value": "254700000000 - Jane Doe"}]}}}
+        self.assertEqual(self.client.post('/resulturl', json=result).status_code, 200)
+        transaction = self.client.get('/transactions/ref', headers=self.headers).json()['transactions'][0]
+        self.assertEqual(transaction['full_name'], 'Jane Doe')
+        self.assertEqual(transaction['phone_number'], '254700000000')
+
 
 if __name__ == '__main__':
     unittest.main()
