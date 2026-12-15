@@ -169,6 +169,7 @@ async def result_url(request: Request, db: Session = Depends(get_db)):
                 if phone:
                     transaction.phone_number = phone
                 if name:
+                    print(name)
                     transaction.full_name = name
                 db.commit()
             elif not transaction:
