@@ -18,6 +18,23 @@ class RequestDiagnosticsTests(unittest.TestCase):
         self.assertIn('401.002', logs.output[0])
         self.assertNotIn('sensitive', logs.output[0])
 
+    @patch('utils.requests.request', side_effect=requests.ReadTimeout("secret should not appear"))
+    def test_read_timeout_diagnostics_do_not_log_exception_message(self, request):
+        with self.assertLogs('uvicorn.error', level='ERROR') as logs:
+            with self.assertRaises(HTTPException):
+                request_json('GET', 'https://example.com/oauth/v1/generate')
+        self.assertIn('phase=response read', logs.output[0])
+        self.assertIn('ReadTimeout', logs.output[0])
+        self.assertIn('host=example.com', logs.output[0])
+        self.assertNotIn('secret should not appear', logs.output[0])
+
+    @patch('utils.requests.request', side_effect=requests.ConnectTimeout())
+    def test_connect_timeout_diagnostics(self, request):
+        with self.assertLogs('uvicorn.error', level='ERROR') as logs:
+            with self.assertRaises(HTTPException):
+                request_json('GET', 'https://example.com/oauth/v1/generate')
+        self.assertIn('phase=connection', logs.output[0])
+
     @patch('utils.requests.request', side_effect=requests.Timeout())
     def test_timeout_identifies_stage(self, request):
         with self.assertLogs('uvicorn.error', level='ERROR'):

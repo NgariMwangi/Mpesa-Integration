@@ -2,6 +2,7 @@ import base64
 import os
 import logging
 import re
+import time
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -39,13 +40,24 @@ def request_json(method, url, **kwargs):
               "/mpesa/b2c/v3/paymentrequest": "B2C payout"}
     stage = stages.get(path, "M-Pesa request")
     host = urlparse(url).hostname or "unknown"
+    started = time.monotonic()
     try:
         response = requests.request(method, url, timeout=15, **kwargs)
     except requests.Timeout as exc:
-        logger.error("M-Pesa %s timed out connecting to %s", stage, host)
+        if isinstance(exc, requests.ConnectTimeout):
+            phase = "connection"
+        elif isinstance(exc, requests.ReadTimeout):
+            phase = "response read"
+        else:
+            phase = "unknown"
+        logger.error("M-Pesa %s timeout: phase=%s exception=%s method=%s host=%s elapsed=%.2fs timeout=15s",
+                     stage, phase, type(exc).__name__, method, host, time.monotonic() - started)
         raise HTTPException(status_code=502, detail=f"M-Pesa {stage} timed out; check server connectivity") from exc
     except requests.ConnectionError as exc:
-        logger.error("M-Pesa %s connection failed to %s (%s)", stage, host, type(exc).__name__)
+        category = "TLS" if isinstance(exc, requests.exceptions.SSLError) else (
+            "proxy" if isinstance(exc, requests.exceptions.ProxyError) else "network/DNS")
+        logger.error("M-Pesa %s connection failed: category=%s exception=%s method=%s host=%s elapsed=%.2fs",
+                     stage, category, type(exc).__name__, method, host, time.monotonic() - started)
         raise HTTPException(status_code=502, detail=f"M-Pesa {stage} connection failed; check server connectivity") from exc
     except requests.RequestException as exc:
         logger.error("M-Pesa %s request failed (%s)", stage, type(exc).__name__)
