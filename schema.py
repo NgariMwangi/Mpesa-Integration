@@ -26,3 +26,11 @@ class MpesacallbackResponse(BaseModel):
     PhoneNumber: str
 class RegisterUrlPayload(BaseModel):
     ConfirmationUrl: str
+
+from typing import Literal
+
+class B2CPayoutPayload(BaseModel):
+    phone_number: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^254[0-9]{9}$")]
+    amount: int = Field(gt=0, strict=True)
+    command_id: Literal["BusinessPayment", "SalaryPayment", "PromotionPayment"] = "BusinessPayment"
+    remarks: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)] = "Business payment"

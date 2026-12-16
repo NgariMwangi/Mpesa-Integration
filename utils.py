@@ -35,7 +35,8 @@ def request_json(method, url, **kwargs):
     path = urlparse(url).path
     stages = {"/oauth/v1/generate": "authentication", "/mpesa/stkpush/v1/processrequest": "STK push",
               "/mpesa/c2b/v2/registerurl": "C2B URL registration",
-              "/mpesa/transactionstatus/v1/query": "transaction status query"}
+              "/mpesa/transactionstatus/v1/query": "transaction status query",
+              "/mpesa/b2c/v3/paymentrequest": "B2C payout"}
     stage = stages.get(path, "M-Pesa request")
     host = urlparse(url).hostname or "unknown"
     try:

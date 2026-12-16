@@ -33,3 +33,21 @@ class Transaction(Base):
     phone_number = Column(String, nullable=True)
     trans_time = Column(String, nullable=False)
     full_name = Column(String, nullable=True)
+
+class B2CPayout(Base):
+    __tablename__ = "b2c_payouts"
+
+    id = Column(Integer, primary_key=True)
+    idempotency_key = Column(String(128), unique=True, nullable=False)
+    originator_conversation_id = Column(String(64), unique=True, nullable=False)
+    conversation_id = Column(String(128), nullable=True, index=True)
+    phone_number = Column(String(12), nullable=False)
+    amount = Column(Integer, nullable=False)
+    command_id = Column(String(32), nullable=False)
+    remarks = Column(String(100), nullable=False)
+    status = Column(String(32), nullable=False, default="SUBMITTING")
+    result_code = Column(Integer, nullable=True)
+    result_desc = Column(String(500), nullable=True)
+    receipt_number = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
