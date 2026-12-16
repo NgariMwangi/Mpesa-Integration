@@ -3,6 +3,7 @@ import os
 import secrets
 import uuid
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -11,7 +12,7 @@ from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
 
-from database import Base, StkPushTransaction, Transaction, B2CPayout
+from database import Base, StkPushTransaction, Transaction, B2CPayout, BalanceQuery
 from query import query_transaction_status
 from schema import STKPushPayload, B2CPayoutPayload
 from utils import authenticator, base_url, callback_url, generate_password, get_timestamp, request_json, required_setting
@@ -356,3 +357,119 @@ async def b2c_timeout(request: Request, db: Session = Depends(get_db)):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid B2C callback")
     return b2c_callback_result(body, db, timeout=True)
+
+
+def balance_data(query):
+    return {"query_id": query.id, "status": query.status,
+            "originator_conversation_id": query.originator_conversation_id,
+            "conversation_id": query.conversation_id, "result_code": query.result_code,
+            "result_desc": query.result_desc, "account_balance": query.account_balance,
+            "created_at": query.created_at, "updated_at": query.updated_at}
+
+
+def balance_callback_address(setting, query_id):
+    base = callback_url(setting)
+    parsed = urlsplit(base)
+    if parsed.query or parsed.fragment:
+        raise HTTPException(status_code=503, detail=f"{setting} must not contain a query or fragment")
+    return base.rstrip("/") + "/" + query_id
+
+
+@app.post("/balance", dependencies=[Depends(require_b2c_key)], tags=["Balance"], status_code=202)
+def request_balance(db: Session = Depends(get_db)):
+    shortcode = required_setting("BUSINESS_SHORTCODE")
+    initiator = required_setting("INITIATOR_NAME")
+    credential = required_setting("SECURITY_CREDENTIAL")
+    query_id = uuid.uuid4().hex
+    result_url = balance_callback_address("BALANCE_RESULT_URL", query_id)
+    timeout_url = balance_callback_address("BALANCE_TIMEOUT_URL", query_id)
+    query = BalanceQuery(id=query_id, status="SUBMITTING")
+    db.add(query)
+    db.commit()
+    body = {"Initiator": initiator, "SecurityCredential": credential, "CommandID": "AccountBalance",
+            "PartyA": shortcode, "IdentifierType": "4", "Remarks": "Account balance query",
+            "QueueTimeOutURL": timeout_url, "ResultURL": result_url}
+    try:
+        token = authenticator()
+        response = request_json("POST", base_url + "mpesa/accountbalance/v1/query",
+            headers={"Authorization": f"Bearer {token}"}, json=body)
+        if str(response.get("ResponseCode")) != "0" or not response.get("ConversationID"):
+            raise ValueError("Invalid balance response")
+    except (HTTPException, ValueError) as exc:
+        db.query(BalanceQuery).filter_by(id=query_id, status="SUBMITTING").update({"status": "UNKNOWN"})
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"Balance request failed or outcome unknown; query ID: {query_id}") from exc
+    # A callback can arrive before this synchronous response; do not overwrite it.
+    db.query(BalanceQuery).filter_by(id=query_id, status="SUBMITTING").update({
+        "status": "PENDING", "conversation_id": str(response["ConversationID"]),
+        "originator_conversation_id": str(response.get("OriginatorConversationID") or "") or None})
+    db.commit()
+    db.expire_all()
+    return balance_data(db.query(BalanceQuery).filter_by(id=query_id).one())
+
+
+@app.get("/balance/{query_id}", dependencies=[Depends(require_b2c_key)], tags=["Balance"])
+def get_balance_query(query_id: str, db: Session = Depends(get_db)):
+    query = db.query(BalanceQuery).filter_by(id=query_id).first()
+    if not query:
+        raise HTTPException(status_code=404, detail="Balance query not found")
+    return balance_data(query)
+
+
+def update_balance_callback(query_id, body, db, timeout=False):
+    if not isinstance(body, dict) or not isinstance(body.get("Result"), dict):
+        raise HTTPException(status_code=400, detail="Invalid balance callback")
+    result = body["Result"]
+    query = db.query(BalanceQuery).filter_by(id=query_id).with_for_update().first()
+    if not query:
+        raise HTTPException(status_code=404, detail="Balance query not found")
+    conversation = result.get("ConversationID")
+    if query.conversation_id and conversation and query.conversation_id != conversation:
+        raise HTTPException(status_code=409, detail="Balance conversation ID mismatch")
+    if timeout:
+        if query.status not in ("SUCCESS", "FAILED", "INCOMPLETE"):
+            query.status = "UNKNOWN"
+    else:
+        code = result.get("ResultCode")
+        if isinstance(code, bool) or not isinstance(code, int):
+            raise HTTPException(status_code=400, detail="Invalid balance result code")
+        if query.status in ("SUCCESS", "FAILED", "INCOMPLETE"):
+            if query.result_code != code:
+                raise HTTPException(status_code=409, detail="Conflicting balance result")
+            return {"ResultCode": 0, "ResultDesc": "Accepted"}
+        params = result.get("ResultParameters") or {}
+        if not isinstance(params, dict) or not isinstance(params.get("ResultParameter", []), list):
+            raise HTTPException(status_code=400, detail="Invalid balance result parameters")
+        entries = params.get("ResultParameter", [])
+        balances = [item.get("Value") for item in entries if isinstance(item, dict) and item.get("Key") == "AccountBalance"]
+        balance = balances[0] if balances else None
+        query.status = "FAILED" if code != 0 else ("SUCCESS" if isinstance(balance, str) and balance else "INCOMPLETE")
+        query.result_code = code
+        query.result_desc = str(result.get("ResultDesc") or "")[:500]
+        if query.status == "SUCCESS":
+            query.account_balance = balance[:4000]
+        if conversation:
+            query.conversation_id = str(conversation)[:128]
+        origin = result.get("OriginatorConversationID")
+        if origin:
+            query.originator_conversation_id = str(origin)[:128]
+    db.commit()
+    return {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+
+@app.post("/balance/result/{query_id}", tags=["Balance"])
+async def balance_result(query_id: str, request: Request, db: Session = Depends(get_db)):
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid balance callback")
+    return update_balance_callback(query_id, body, db)
+
+
+@app.post("/balance/timeout/{query_id}", tags=["Balance"])
+async def balance_timeout(query_id: str, request: Request, db: Session = Depends(get_db)):
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid balance callback")
+    return update_balance_callback(query_id, body, db, timeout=True)

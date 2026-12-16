@@ -51,3 +51,17 @@ class B2CPayout(Base):
     receipt_number = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class BalanceQuery(Base):
+    __tablename__ = "balance_queries"
+
+    id = Column(String(32), primary_key=True)
+    status = Column(String(32), nullable=False, default="SUBMITTING")
+    originator_conversation_id = Column(String(128), nullable=True)
+    conversation_id = Column(String(128), nullable=True)
+    result_code = Column(Integer, nullable=True)
+    result_desc = Column(String(500), nullable=True)
+    account_balance = Column(String(4000), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
