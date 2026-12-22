@@ -1,0 +1,33 @@
+import os
+from unittest.mock import patch
+from test_root_app import AppTests
+from database import Transaction
+
+@patch.dict(os.environ, {'ADMIN_API_KEY':'admin-test'})
+class TenantTests(AppTests):
+    def test_tenant_isolation_fees_and_reconciliation(self):
+        admin={'X-Admin-Key':'admin-test'}
+        first=self.client.post('/v1/organizations', headers=admin, json={'name':'One','prefix':'ONE'}).json()
+        second=self.client.post('/v1/organizations', headers=admin, json={'name':'Two','prefix':'TWO'}).json()
+        self.assertNotEqual(first['c2b_api_key'], first['b2c_api_key'])
+        self.session.add(Transaction(transaction_number='receipt', trans_amount=100.0, first_name='', trans_time='2026', account_reference='ONE-INV'))
+        self.session.commit()
+        self.assertEqual(self.client.post('/v1/organizations/2/reconcile-deposit',headers=admin,json={'receipt':'receipt'}).status_code,409)
+        self.assertEqual(self.client.post('/v1/organizations/1/reconcile-deposit',headers=admin,json={'receipt':'receipt'}).status_code,200)
+        self.assertEqual(self.client.post('/v1/organizations/1/reconcile-deposit',headers=admin,json={'receipt':'receipt'}).status_code,200)
+        one={'X-API-Key':first['c2b_api_key']}; two={'X-API-Key':second['c2b_api_key']}
+        self.assertEqual(self.client.get('/v1/balance',headers=one).json()['available_cents'],10000)
+        self.assertEqual(self.client.get('/v1/balance',headers=two).json()['available_cents'],0)
+        self.assertEqual(len(self.client.get('/v1/deposits',headers=one).json()),1)
+        self.assertEqual(self.client.get('/v1/deposits',headers={'X-API-Key':first['b2c_api_key']}).status_code,403)
+        bands=[{'min_cents':1000,'max_cents':100000,'fee_cents':500}]
+        self.assertEqual(self.client.put('/v1/fees/safaricom',headers=admin,json=bands).status_code,200)
+        self.assertEqual(self.client.put('/v1/fees/1',headers=admin,json=[{**bands[0],'fee_cents':1000}]).status_code,200)
+        quote=self.client.get('/v1/payout-quote?amount_cents=5000',headers={'X-API-Key':first['b2c_api_key']}).json()
+        self.assertEqual(quote['total_cents'],6500)
+        self.assertEqual(self.client.post('/v1/payout-reservations',headers={'X-API-Key':first['b2c_api_key']},json={'phone_number':'254712345678','amount_cents':5000,'idempotency_key':'1'}).status_code,503)
+
+    def test_fee_ranges_cannot_overlap(self):
+        headers={'X-Admin-Key':'admin-test'}
+        bands=[{'min_cents':100,'max_cents':500,'fee_cents':0},{'min_cents':500,'max_cents':900,'fee_cents':0}]
+        self.assertEqual(self.client.put('/v1/fees/safaricom',headers=headers,json=bands).status_code,422)

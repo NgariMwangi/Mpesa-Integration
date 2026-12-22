@@ -7,3 +7,6 @@ __pycache__
 *.db
 Mpesa Sharing Credential APP
 Tech Tutor Wallet
+
+frontend/node_modules
+frontend/dist

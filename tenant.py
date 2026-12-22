@@ -1,0 +1,242 @@
+"""Tenant management and provisional ledger. Payouts are reserved, not transmitted."""
+import hashlib
+import os
+import re
+import secrets
+from decimal import Decimal, InvalidOperation
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from typing_extensions import Annotated
+
+from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction
+
+
+def digest(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+class OrgInput(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+    prefix: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Z0-9]{2,10}$")]
+
+
+class BandInput(BaseModel):
+    min_cents: int = Field(ge=1, strict=True)
+    max_cents: int = Field(ge=1, strict=True)
+    fee_cents: int = Field(ge=0, strict=True)
+
+
+class DepositInput(BaseModel):
+    receipt: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
+class PayoutInput(BaseModel):
+    phone_number: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^254[0-9]{9}$")]
+    amount_cents: int = Field(gt=0, multiple_of=100, strict=True)
+    idempotency_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
+def create_tenant_router(get_db):
+    router = APIRouter(prefix="/v1", tags=["Organizations"])
+
+    def admin(x_admin_key: str = Header(default="")):
+        expected = os.getenv("ADMIN_API_KEY", "").strip()
+        if not expected:
+            raise HTTPException(503, "ADMIN_API_KEY is not configured")
+        if not secrets.compare_digest(x_admin_key, expected):
+            raise HTTPException(401, "Invalid administrator key")
+
+    def get_org(x_api_key: str = Header(default=""), db: Session = Depends(get_db)):
+        if not x_api_key:
+            raise HTTPException(401, "Missing organization key")
+        key_hash = digest(x_api_key)
+        org = db.query(Organization).filter((Organization.c2b_key_hash == key_hash) | (Organization.b2c_key_hash == key_hash)).first()
+        if not org:
+            raise HTTPException(401, "Invalid organization key")
+        return org, "c2b" if secrets.compare_digest(org.c2b_key_hash, key_hash) else "b2c"
+
+    def balance(db, org_id):
+        return int(db.query(func.coalesce(func.sum(TenantEntry.amount_cents), 0)).filter(TenantEntry.organization_id == org_id).scalar())
+
+    def fee(db, org_id, amount):
+        matches = db.query(FeeBand).filter(FeeBand.organization_id == org_id, FeeBand.min_cents <= amount, FeeBand.max_cents >= amount).all()
+        if len(matches) != 1:
+            raise HTTPException(409, "A matching fee band is required")
+        return matches[0].fee_cents
+
+    def org_data(org):
+        return {"id": org.id, "name": org.name, "prefix": org.prefix}
+
+    @router.post("/organizations", dependencies=[Depends(admin)], status_code=201)
+    def create_org(payload: OrgInput, db: Session = Depends(get_db)):
+        c2b, b2c = "c2b_" + secrets.token_urlsafe(32), "b2c_" + secrets.token_urlsafe(32)
+        org = Organization(name=payload.name, prefix=payload.prefix, c2b_key_hash=digest(c2b), b2c_key_hash=digest(b2c))
+        db.add(org)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "Organization prefix already exists")
+        return {**org_data(org), "c2b_api_key": c2b, "b2c_api_key": b2c}
+
+    @router.get("/organizations", dependencies=[Depends(admin)])
+    def list_orgs(db: Session = Depends(get_db)):
+        return [org_data(x) for x in db.query(Organization).order_by(Organization.id).all()]
+
+    @router.get("/me")
+    def me(auth=Depends(get_org)):
+        org, role = auth
+        return {**org_data(org), "key_type": role}
+
+    @router.put("/fees/{scope}", dependencies=[Depends(admin)])
+    def set_fees(scope: str, bands: list[BandInput], db: Session = Depends(get_db)):
+        if scope == "safaricom":
+            org_id = None
+        elif scope.isdigit() and int(scope) > 0:
+            org_id = int(scope)
+            if not db.query(Organization).filter_by(id=org_id).first():
+                raise HTTPException(404, "Organization not found")
+        else:
+            raise HTTPException(400, "Invalid fee scope")
+        if not bands:
+            raise HTTPException(422, "At least one fee band is required")
+        ordered = sorted(bands, key=lambda x: x.min_cents)
+        if any(x.max_cents < x.min_cents for x in ordered) or any(a.max_cents >= b.min_cents for a, b in zip(ordered, ordered[1:])):
+            raise HTTPException(422, "Fee ranges must be valid and non-overlapping")
+        db.query(FeeBand).filter(FeeBand.organization_id == org_id).delete(synchronize_session=False)
+        db.add_all([FeeBand(organization_id=org_id, **b.model_dump()) for b in ordered])
+        db.commit()
+        return {"scope": scope, "bands": [b.model_dump() for b in ordered]}
+
+    @router.get("/fees/{scope}", dependencies=[Depends(admin)])
+    def get_fees(scope: str, db: Session = Depends(get_db)):
+        if scope == "safaricom":
+            org_id = None
+        elif scope.isdigit() and int(scope) > 0:
+            org_id = int(scope)
+        else:
+            raise HTTPException(400, "Invalid fee scope")
+        return [{"min_cents": b.min_cents, "max_cents": b.max_cents, "fee_cents": b.fee_cents} for b in db.query(FeeBand).filter(FeeBand.organization_id == org_id).order_by(FeeBand.min_cents).all()]
+
+    @router.post("/organizations/{org_id}/reconcile-deposit", dependencies=[Depends(admin)])
+    def reconcile_deposit(org_id: int, payload: DepositInput, db: Session = Depends(get_db)):
+        # The administrator must independently verify the receipt with M-Pesa before using this endpoint.
+        org = db.query(Organization).filter_by(id=org_id).with_for_update().first()
+        if not org:
+            raise HTTPException(404, "Organization not found")
+        existing = db.query(TenantDeposit).filter_by(receipt=payload.receipt).first()
+        if existing:
+            if existing.organization_id != org_id:
+                raise HTTPException(409, "Receipt already assigned")
+            return {"receipt": existing.receipt, "amount_cents": existing.amount_cents, "status": existing.status}
+        matches = db.query(Transaction).filter_by(transaction_number=payload.receipt).all()
+        if len(matches) != 1:
+            raise HTTPException(409, "Receipt must match exactly one C2B confirmation")
+        txn = matches[0]
+        if not txn.account_reference.upper().startswith(org.prefix + "-"):
+            raise HTTPException(409, "Payment reference does not match the organization prefix")
+        try:
+            amount = Decimal(str(txn.trans_amount)) * 100
+            if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+                raise ValueError()
+        except (InvalidOperation, ValueError):
+            raise HTTPException(409, "Invalid payment amount")
+        amount_cents = int(amount)
+        db.add(TenantDeposit(organization_id=org_id, receipt=payload.receipt, amount_cents=amount_cents, account_reference=txn.account_reference))
+        db.add(TenantEntry(organization_id=org_id, kind="DEPOSIT", amount_cents=amount_cents, reference=payload.receipt))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "Receipt was already reconciled")
+        return {"receipt": payload.receipt, "amount_cents": amount_cents, "status": "VERIFIED"}
+
+    @router.get("/balance")
+    def get_balance(auth=Depends(get_org), db: Session = Depends(get_db)):
+        org, _ = auth
+        return {"organization_id": org.id, "available_cents": balance(db, org.id), "currency": "KES"}
+
+    @router.get("/ledger")
+    def ledger(limit: int = 50, offset: int = 0, auth=Depends(get_org), db: Session = Depends(get_db)):
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Invalid pagination")
+        org, _ = auth
+        entries = db.query(TenantEntry).filter_by(organization_id=org.id).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
+        return [{"id": e.id, "kind": e.kind, "amount_cents": e.amount_cents, "reference": e.reference, "created_at": e.created_at} for e in entries]
+
+    @router.get("/deposits")
+    def deposits(auth=Depends(get_org), db: Session = Depends(get_db)):
+        org, role = auth
+        if role != "c2b":
+            raise HTTPException(403, "C2B key required")
+        return [{"receipt": d.receipt, "amount_cents": d.amount_cents, "account_reference": d.account_reference, "status": d.status} for d in db.query(TenantDeposit).filter_by(organization_id=org.id).order_by(TenantDeposit.id.desc()).limit(100).all()]
+
+    @router.get("/payout-quote")
+    def quote(amount_cents: int, auth=Depends(get_org), db: Session = Depends(get_db)):
+        org, role = auth
+        if role != "b2c":
+            raise HTTPException(403, "B2C key required")
+        if amount_cents <= 0 or amount_cents % 100:
+            raise HTTPException(422, "Amount must be a positive whole KES value in cents")
+        provider, service = fee(db, None, amount_cents), fee(db, org.id, amount_cents)
+        return {"amount_cents": amount_cents, "safaricom_fee_cents": provider, "organization_fee_cents": service, "total_cents": amount_cents + provider + service}
+
+    @router.post("/payout-reservations", status_code=201)
+    def reserve(payload: PayoutInput, auth=Depends(get_org), db: Session = Depends(get_db)):
+        org, role = auth
+        if role != "b2c":
+            raise HTTPException(403, "B2C key required")
+        if db.bind.dialect.name != "postgresql":
+            raise HTTPException(503, "Payout reservations require PostgreSQL")
+        org_id = org.id
+        db.query(Organization).filter_by(id=org_id).with_for_update().one()
+        existing = db.query(TenantPayout).filter_by(organization_id=org_id, idempotency_key=payload.idempotency_key).first()
+        if existing:
+            if existing.amount_cents != payload.amount_cents or existing.phone_number != payload.phone_number:
+                raise HTTPException(409, "Idempotency key already used for another payout")
+            return {"id": existing.id, "status": existing.status, "amount_cents": existing.amount_cents, "safaricom_fee_cents": existing.provider_fee_cents, "organization_fee_cents": existing.organization_fee_cents}
+        provider, service = fee(db, None, payload.amount_cents), fee(db, org_id, payload.amount_cents)
+        total = payload.amount_cents + provider + service
+        if balance(db, org_id) < total:
+            raise HTTPException(409, "Insufficient organization balance")
+        payout = TenantPayout(organization_id=org_id, idempotency_key=payload.idempotency_key, phone_number=payload.phone_number, amount_cents=payload.amount_cents, provider_fee_cents=provider, organization_fee_cents=service)
+        db.add(payout)
+        db.flush()
+        db.add(TenantEntry(organization_id=org_id, kind="PAYOUT_RESERVATION", amount_cents=-total, reference=str(payout.id)))
+        db.commit()
+        return {"id": payout.id, "status": payout.status, "amount_cents": payout.amount_cents, "safaricom_fee_cents": provider, "organization_fee_cents": service}
+
+    @router.post("/organizations/{org_id}/payout-reservations/{payout_id}/release", dependencies=[Depends(admin)])
+    def release_reservation(org_id: int, payout_id: int, db: Session = Depends(get_db)):
+        # Reservations created by this module have not been submitted to Safaricom.
+        if db.bind.dialect.name != "postgresql":
+            raise HTTPException(503, "Payout releases require PostgreSQL")
+        org = db.query(Organization).filter_by(id=org_id).with_for_update().first()
+        if not org:
+            raise HTTPException(404, "Organization not found")
+        payout = db.query(TenantPayout).filter_by(id=payout_id, organization_id=org_id).first()
+        if not payout:
+            raise HTTPException(404, "Reservation not found")
+        if payout.status == "RELEASED":
+            return {"id": payout.id, "status": payout.status}
+        if payout.status != "RESERVED":
+            raise HTTPException(409, "Only unsubmitted reservations can be released")
+        total = payout.amount_cents + payout.provider_fee_cents + payout.organization_fee_cents
+        db.add(TenantEntry(organization_id=org_id, kind="PAYOUT_RELEASE", amount_cents=total, reference=str(payout.id)))
+        payout.status = "RELEASED"
+        db.commit()
+        return {"id": payout.id, "status": payout.status}
+
+    @router.get("/payout-reservations")
+    def payouts(auth=Depends(get_org), db: Session = Depends(get_db)):
+        org, role = auth
+        if role != "b2c":
+            raise HTTPException(403, "B2C key required")
+        rows = db.query(TenantPayout).filter_by(organization_id=org.id).order_by(TenantPayout.id.desc()).limit(100).all()
+        return [{"id": p.id, "status": p.status, "amount_cents": p.amount_cents, "safaricom_fee_cents": p.provider_fee_cents, "organization_fee_cents": p.organization_fee_cents} for p in rows]
+    return router

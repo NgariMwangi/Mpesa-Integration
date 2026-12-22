@@ -65,3 +65,57 @@ class BalanceQuery(Base):
     account_balance = Column(String(4000), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+# Tenant accounting uses integer minor units; legacy transaction tables remain unchanged.
+from sqlalchemy import BigInteger, ForeignKey, UniqueConstraint
+
+class Organization(Base):
+    __tablename__ = "organizations"
+    id = Column(Integer, primary_key=True)
+    name = Column(String(120), nullable=False)
+    prefix = Column(String(12), unique=True, nullable=False, index=True)
+    c2b_key_hash = Column(String(64), unique=True, nullable=False)
+    b2c_key_hash = Column(String(64), unique=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+class FeeBand(Base):
+    __tablename__ = "organization_fee_bands"
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    min_cents = Column(BigInteger, nullable=False)
+    max_cents = Column(BigInteger, nullable=False)
+    fee_cents = Column(BigInteger, nullable=False)
+
+class TenantEntry(Base):
+    __tablename__ = "organization_ledger"
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    kind = Column(String(32), nullable=False)
+    amount_cents = Column(BigInteger, nullable=False)
+    reference = Column(String(128), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    __table_args__ = (UniqueConstraint("organization_id", "kind", "reference", name="uq_org_entry_reference"),)
+
+class TenantDeposit(Base):
+    __tablename__ = "organization_deposits"
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    receipt = Column(String(128), unique=True, nullable=False)
+    amount_cents = Column(BigInteger, nullable=False)
+    account_reference = Column(String(128), nullable=False)
+    status = Column(String(32), nullable=False, default="VERIFIED")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+class TenantPayout(Base):
+    __tablename__ = "organization_payout_requests"
+    id = Column(Integer, primary_key=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=False, index=True)
+    idempotency_key = Column(String(128), nullable=False)
+    phone_number = Column(String(12), nullable=False)
+    amount_cents = Column(BigInteger, nullable=False)
+    provider_fee_cents = Column(BigInteger, nullable=False)
+    organization_fee_cents = Column(BigInteger, nullable=False)
+    status = Column(String(32), nullable=False, default="RESERVED")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    __table_args__ = (UniqueConstraint("organization_id", "idempotency_key", name="uq_org_payout_key"),)
