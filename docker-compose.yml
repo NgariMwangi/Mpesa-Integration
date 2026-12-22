@@ -23,7 +23,7 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "127.0.0.1:3000:80"
+      - "127.0.0.1:3010:80"
     depends_on:
       fastapi-app:
         condition: service_healthy
