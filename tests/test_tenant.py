@@ -31,3 +31,20 @@ class TenantTests(AppTests):
         headers={'X-Admin-Key':'admin-test'}
         bands=[{'min_cents':100,'max_cents':500,'fee_cents':0},{'min_cents':500,'max_cents':900,'fee_cents':0}]
         self.assertEqual(self.client.put('/v1/fees/safaricom',headers=headers,json=bands).status_code,422)
+
+    def test_safaricom_preset_boundaries_and_no_automatic_overwrite(self):
+        admin = {'X-Admin-Key': 'admin-test'}
+        old = [{'min_cents': 1000, 'max_cents': 10000, 'fee_cents': 123}]
+        self.assertEqual(self.client.put('/v1/fees/safaricom', headers=admin, json=old).status_code, 200)
+        self.assertEqual(self.client.get('/v1/fees/presets/safaricom-b2c').status_code, 401)
+        response = self.client.get('/v1/fees/presets/safaricom-b2c', headers=admin)
+        self.assertEqual(response.status_code, 200)
+        bands = response.json()['bands']
+        self.assertEqual(self.client.get('/v1/fees/safaricom', headers=admin).json(), old)
+        self.assertEqual(self.client.put('/v1/fees/safaricom', headers=admin, json=bands).status_code, 200)
+        def charge(kes):
+            matching = [b['fee_cents'] for b in bands if b['min_cents'] <= kes * 100 <= b['max_cents']]
+            self.assertEqual(len(matching), 1)
+            return matching[0]
+        self.assertEqual([charge(x) for x in (10, 49, 50, 100, 101, 500, 1500, 1501, 250000)],
+                         [0, 0, 0, 0, 500, 500, 500, 900, 1300])

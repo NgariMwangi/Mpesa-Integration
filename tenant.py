@@ -16,6 +16,20 @@ from typing_extensions import Annotated
 from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction
 
 
+# Safaricom B2C registered-user business tariff, published tariff form, first table.
+# KES 10 minimum reflects Safaricom's documented B2C transaction minimum.
+SAFARICOM_B2C_SOURCE = "https://www.safaricom.co.ke/images/Downloads/M-PESA-BULK-PAYMENT-TARIFF-FORM.pdf"
+SAFARICOM_B2C_REGISTERED_KES = (
+    (10, 49, 0), (50, 100, 0), (101, 500, 5), (501, 1000, 5),
+    (1001, 1500, 5), (1501, 2500, 9), (2501, 3500, 9),
+    (3501, 5000, 9), (5001, 7500, 11), (7501, 10000, 11),
+    (10001, 15000, 11), (15001, 20000, 11), (20001, 25000, 13),
+    (25001, 30000, 13), (30001, 35000, 13), (35001, 40000, 13),
+    (40001, 45000, 13), (45001, 50000, 13), (50001, 70000, 13),
+    (70001, 250000, 13),
+)
+
+
 def digest(key):
     return hashlib.sha256(key.encode()).hexdigest()
 
@@ -92,6 +106,16 @@ def create_tenant_router(get_db):
     def me(auth=Depends(get_org)):
         org, role = auth
         return {**org_data(org), "key_type": role}
+
+    @router.get("/fees/presets/safaricom-b2c", dependencies=[Depends(admin)])
+    def safaricom_b2c_preset():
+        return {
+            "name": "B2C payments to registered M-Pesa users (business charge)",
+            "source": SAFARICOM_B2C_SOURCE,
+            "note": "Reference tariff; confirm your shortcode's actual tariff before saving. Excludes withdrawal charges and other recipient networks.",
+            "bands": [{"min_cents": low * 100, "max_cents": high * 100, "fee_cents": fee * 100}
+                      for low, high, fee in SAFARICOM_B2C_REGISTERED_KES],
+        }
 
     @router.put("/fees/{scope}", dependencies=[Depends(admin)])
     def set_fees(scope: str, bands: list[BandInput], db: Session = Depends(get_db)):
