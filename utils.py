@@ -38,7 +38,8 @@ def request_json(method, url, **kwargs):
               "/mpesa/c2b/v2/registerurl": "C2B URL registration",
               "/mpesa/transactionstatus/v1/query": "transaction status query",
               "/mpesa/b2c/v3/paymentrequest": "B2C payout",
-              "/mpesa/accountbalance/v1/query": "account balance"}
+              "/mpesa/accountbalance/v1/query": "account balance",
+              "/pulltransactions/v1/query": "pull transactions"}
     stage = stages.get(path, "M-Pesa request")
     host = urlparse(url).hostname or "unknown"
     started = time.monotonic()

@@ -4,6 +4,9 @@ import os
 import re
 import secrets
 from decimal import Decimal, InvalidOperation
+from datetime import datetime, timedelta
+import json
+import pytz
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -13,7 +16,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing_extensions import Annotated
 
-from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction
+from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction, DepositCandidate
+from utils import authenticator, base_url, request_json, required_setting
 
 
 # Safaricom B2C registered-user business tariff, published tariff form, first table.
@@ -180,6 +184,9 @@ def create_tenant_router(get_db):
         except (InvalidOperation, ValueError):
             raise HTTPException(409, "Invalid payment amount")
         amount_cents = int(amount)
+        candidate = db.query(DepositCandidate).filter_by(receipt=payload.receipt.upper()).first()
+        if candidate:
+            candidate.status, candidate.reason, candidate.organization_id = "CREDITED", None, org_id
         db.add(TenantDeposit(organization_id=org_id, receipt=payload.receipt, amount_cents=amount_cents, account_reference=txn.account_reference))
         db.add(TenantEntry(organization_id=org_id, kind="DEPOSIT", amount_cents=amount_cents, reference=payload.receipt))
         try:
@@ -188,6 +195,46 @@ def create_tenant_router(get_db):
             db.rollback()
             raise HTTPException(409, "Receipt was already reconciled")
         return {"receipt": payload.receipt, "amount_cents": amount_cents, "status": "VERIFIED"}
+
+    @router.get("/pull-diagnostics", dependencies=[Depends(admin)])
+    def pull_diagnostics():
+        # Read-only: inspect the structure, not transaction values, without crediting any funds.
+        now = datetime.now(pytz.timezone("Africa/Nairobi"))
+        payload = {"ShortCode": required_setting("BUSINESS_SHORTCODE"),
+                   "StartDate": (now - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S"),
+                   "EndDate": now.strftime("%Y-%m-%d %H:%M:%S"), "OffSetValue": "0"}
+        result = request_json("GET", base_url + "pulltransactions/v1/query",
+                              headers={"Authorization": f"Bearer {authenticator()}"}, json=payload)
+        def shape(value, depth=0):
+            if depth >= 4:
+                return type(value).__name__
+            if isinstance(value, dict):
+                return {key: shape(item, depth + 1) for key, item in list(value.items())[:40]
+                        if isinstance(key, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", key)}
+            if isinstance(value, list):
+                return {"type": "array", "items": len(value), "first_item": shape(value[0], depth + 1) if value else None}
+            if isinstance(value, str) and len(value) <= 100000:
+                try:
+                    nested = json.loads(value)
+                    if isinstance(nested, (dict, list)):
+                        return {"type": "JSON string", "structure": shape(nested, depth + 1)}
+                except (ValueError, TypeError):
+                    pass
+            return type(value).__name__
+        code = result.get("ResponseCode", result.get("ResponseStatus"))
+        if not re.fullmatch(r"[0-9.]{1,20}", str(code or "")):
+            code = None
+        return {"response_code": code, "response_structure": shape(result), "window_minutes": 30,
+                "message": "Read-only diagnostic; no deposits were credited."}
+
+    @router.get("/deposit-review", dependencies=[Depends(admin)])
+    def deposit_review(limit: int = 50, offset: int = 0, db: Session = Depends(get_db)):
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Invalid pagination")
+        items = db.query(DepositCandidate).filter(DepositCandidate.status.in_(("PENDING", "REVIEW"))).order_by(DepositCandidate.id.desc()).offset(offset).limit(limit).all()
+        return [{"receipt": x.receipt, "account_reference": x.account_reference,
+                 "amount_cents": x.amount_cents, "organization_id": x.organization_id,
+                 "status": x.status, "reason": x.reason, "created_at": x.created_at} for x in items]
 
     @router.get("/organizations/{org_id}/statement", dependencies=[Depends(admin)])
     def organization_statement(org_id: int, limit: int = 51, offset: int = 0, db: Session = Depends(get_db)):

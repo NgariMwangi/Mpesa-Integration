@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from database import Base, StkPushTransaction, Transaction, B2CPayout, BalanceQuery
 from query import query_transaction_status
+from deposit_intake import record_candidate
 from schema import STKPushPayload, B2CPayoutPayload
 from utils import authenticator, base_url, callback_url, generate_password, get_timestamp, request_json, required_setting
 
@@ -156,6 +157,7 @@ async def confirmation_url(request: Request, db: Session = Depends(get_db)):
         if not existing.phone_number and phone:
             existing.phone_number = phone
         db.commit()
+    record_candidate(db, body)
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
@@ -172,7 +174,6 @@ async def result_url(request: Request, db: Session = Depends(get_db)):
                 if phone:
                     transaction.phone_number = phone
                 if name:
-                    print(name)
                     transaction.full_name = name
                 db.commit()
             elif not transaction:

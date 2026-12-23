@@ -119,3 +119,17 @@ class TenantPayout(Base):
     status = Column(String(32), nullable=False, default="RESERVED")
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     __table_args__ = (UniqueConstraint("organization_id", "idempotency_key", name="uq_org_payout_key"),)
+
+
+class DepositCandidate(Base):
+    """Untrusted payment notification; never itself an authorization to credit funds."""
+    __tablename__ = "deposit_candidates"
+    id = Column(Integer, primary_key=True)
+    receipt = Column(String(128), unique=True, nullable=False, index=True)
+    account_reference = Column(String(128), nullable=False)
+    amount_cents = Column(BigInteger, nullable=True)
+    organization_id = Column(Integer, ForeignKey("organizations.id"), nullable=True, index=True)
+    status = Column(String(32), nullable=False)
+    reason = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

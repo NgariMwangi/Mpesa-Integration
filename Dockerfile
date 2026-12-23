@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py database.py schema.py query.py utils.py tenant.py encryptpass.py ./
+COPY main.py database.py schema.py query.py utils.py tenant.py deposit_intake.py encryptpass.py ./
 COPY public_key.pem ProductionCertificate.cer ./
 
 EXPOSE 8000

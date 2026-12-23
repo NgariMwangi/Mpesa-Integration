@@ -54,3 +54,8 @@ Tenant payouts are reservations only: **no money is sent**, and there is current
 
 
 The fee schedule screen can load Safaricom's published B2C registered M-Pesa user business-charge tariff as a preset. It covers whole-KES payouts from KES 10 to KES 250,000 and excludes the separate withdrawal-charge tariff and other networks. Loading the preset does not save it; review it against your actual Safaricom agreement before saving. Administrators may also retrieve the preset via `GET /v1/fees/presets/safaricom-b2c` and apply a reviewed schedule via `PUT /v1/fees/safaricom`. Existing fee schedules are never automatically overwritten. Source: https://www.safaricom.co.ke/images/Downloads/M-PESA-BULK-PAYMENT-TARIFF-FORM.pdf.
+
+
+## Deposit verification work in progress
+
+Incoming C2B confirmations create an unverified `deposit_candidates` record and appear under Deposit review. Matching references are pending; conflicting or ambiguous notifications need review. These records never add to organization balances by themselves. Administrators can make a read-only `GET /v1/pull-diagnostics` request with `X-Admin-Key` to check the response code and field structure returned by the Pull Transactions API; the response contains no transaction values, and no balances are changed. The API must first be registered for the shortcode with Safaricom. This diagnostic does not register Pull, and it does not verify a transaction. Automatic Pull verification, polling and crediting are not implemented yet. Existing notifications received before this update are not backfilled into the candidate queue.
