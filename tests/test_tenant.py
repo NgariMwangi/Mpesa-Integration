@@ -48,3 +48,18 @@ class TenantTests(AppTests):
             return matching[0]
         self.assertEqual([charge(x) for x in (10, 49, 50, 100, 101, 500, 1500, 1501, 250000)],
                          [0, 0, 0, 0, 500, 500, 500, 900, 1300])
+
+    def test_admin_statement_is_scoped_and_requires_admin_key(self):
+        admin = {'X-Admin-Key': 'admin-test'}
+        first = self.client.post('/v1/organizations', headers=admin, json={'name': 'One', 'prefix': 'ONE'}).json()
+        second = self.client.post('/v1/organizations', headers=admin, json={'name': 'Two', 'prefix': 'TWO'}).json()
+        self.session.add(Transaction(transaction_number='statement-receipt', trans_amount=100.0, first_name='', trans_time='2026', account_reference='ONE-INV'))
+        self.session.commit()
+        self.assertEqual(self.client.post('/v1/organizations/1/reconcile-deposit', headers=admin, json={'receipt': 'statement-receipt'}).status_code, 200)
+        self.assertEqual(self.client.get('/v1/organizations/1/statement').status_code, 401)
+        self.assertEqual(self.client.get('/v1/organizations/1/statement', headers={'X-API-Key': second['c2b_api_key']}).status_code, 401)
+        statement = self.client.get('/v1/organizations/1/statement', headers=admin).json()
+        self.assertEqual(statement['available_cents'], 10000)
+        self.assertEqual(statement['entries'][0]['reference'], 'statement-receipt')
+        self.assertEqual(self.client.get('/v1/organizations/2/statement', headers=admin).json()['entries'], [])
+        self.assertEqual(self.client.get('/v1/organizations/1/statement?limit=101', headers=admin).status_code, 422)

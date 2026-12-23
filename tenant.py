@@ -180,6 +180,18 @@ def create_tenant_router(get_db):
             raise HTTPException(409, "Receipt was already reconciled")
         return {"receipt": payload.receipt, "amount_cents": amount_cents, "status": "VERIFIED"}
 
+    @router.get("/organizations/{org_id}/statement", dependencies=[Depends(admin)])
+    def organization_statement(org_id: int, limit: int = 51, offset: int = 0, db: Session = Depends(get_db)):
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "Invalid pagination")
+        org = db.query(Organization).filter_by(id=org_id).first()
+        if not org:
+            raise HTTPException(404, "Organization not found")
+        entries = db.query(TenantEntry).filter_by(organization_id=org_id).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
+        return {"organization": org_data(org), "available_cents": balance(db, org_id),
+                "entries": [{"id": e.id, "kind": e.kind, "amount_cents": e.amount_cents,
+                             "reference": e.reference, "created_at": e.created_at} for e in entries]}
+
     @router.get("/balance")
     def get_balance(auth=Depends(get_org), db: Session = Depends(get_db)):
         org, _ = auth
