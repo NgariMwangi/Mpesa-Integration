@@ -63,3 +63,26 @@ class TenantTests(AppTests):
         self.assertEqual(statement['entries'][0]['reference'], 'statement-receipt')
         self.assertEqual(self.client.get('/v1/organizations/2/statement', headers=admin).json()['entries'], [])
         self.assertEqual(self.client.get('/v1/organizations/1/statement?limit=101', headers=admin).status_code, 422)
+
+    def test_unseparated_reference_can_be_reconciled_once(self):
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'CSC', 'prefix': 'CSC'}).json()
+        self.session.add(Transaction(transaction_number='CSC-RECEIPT', trans_amount=5.0, first_name='', trans_time='2026', account_reference='csc1002'))
+        self.session.commit()
+        url = f"/v1/organizations/{org['id']}/reconcile-deposit"
+        self.assertEqual(self.client.post(url, headers=admin, json={'receipt': 'CSC-RECEIPT'}).status_code, 200)
+        self.assertEqual(self.client.post(url, headers=admin, json={'receipt': 'CSC-RECEIPT'}).status_code, 200)
+        statement = self.client.get(f"/v1/organizations/{org['id']}/statement", headers=admin).json()
+        self.assertEqual(statement['available_cents'], 500)
+        self.assertEqual(len(statement['entries']), 1)
+
+    def test_ambiguous_unseparated_reference_is_not_credited(self):
+        admin = {'X-Admin-Key': 'admin-test'}
+        first = self.client.post('/v1/organizations', headers=admin, json={'name': 'First', 'prefix': 'CSC'}).json()
+        second = self.client.post('/v1/organizations', headers=admin, json={'name': 'Second', 'prefix': 'CSC1'}).json()
+        self.session.add(Transaction(transaction_number='AMBIGUOUS', trans_amount=5.0, first_name='', trans_time='2026', account_reference='csc1002'))
+        self.session.commit()
+        for org in (first, second):
+            response = self.client.post(f"/v1/organizations/{org['id']}/reconcile-deposit", headers=admin, json={'receipt': 'AMBIGUOUS'})
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(self.client.get(f"/v1/organizations/{org['id']}/statement", headers=admin).json()['available_cents'], 0)

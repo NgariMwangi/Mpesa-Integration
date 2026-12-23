@@ -162,7 +162,16 @@ def create_tenant_router(get_db):
         if len(matches) != 1:
             raise HTTPException(409, "Receipt must match exactly one C2B confirmation")
         txn = matches[0]
-        if not txn.account_reference.upper().startswith(org.prefix + "-"):
+        # A reference can use either PREFIX-123 or PREFIX123. Reject overlapping
+        # matches: choosing a longer prefix could silently credit the wrong organization.
+        reference = txn.account_reference.strip().upper()
+        matches = [candidate for candidate in db.query(Organization).all()
+                   if reference.startswith(candidate.prefix)
+                   and len(reference) > len(candidate.prefix)
+                   and reference[len(candidate.prefix):].lstrip("-")]
+        if len(matches) > 1:
+            raise HTTPException(409, "Payment reference matches multiple organization prefixes; review manually")
+        if not matches or matches[0].id != org.id:
             raise HTTPException(409, "Payment reference does not match the organization prefix")
         try:
             amount = Decimal(str(txn.trans_amount)) * 100
