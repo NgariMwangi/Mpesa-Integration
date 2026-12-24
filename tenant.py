@@ -3,7 +3,7 @@ import hashlib
 import os
 import secrets
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -16,7 +16,9 @@ from typing_extensions import Annotated
 from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction, DepositCandidate
 
 
-def statement_entries(db, org_id, limit, offset):
+def statement_entries(db, org_id, limit, offset, start_date=None, end_date=None):
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(422, "Start date must be on or before end date")
     # Calculate balances over the complete ledger before applying pagination.
     running = db.query(TenantEntry.id.label("entry_id"),
         func.sum(TenantEntry.amount_cents).over(order_by=TenantEntry.id).label("balance_cents")
@@ -32,11 +34,15 @@ def statement_entries(db, org_id, limit, offset):
         (TenantEntry.kind == "DEPOSIT") & (provider_times.c.matches == 1) &
         (func.length(provider_times.c.trans_time) == 14), provider_times.c.trans_time
     ), else_=posted_at)
-    rows = db.query(TenantEntry, running.c.balance_cents).join(
+    query = db.query(TenantEntry, running.c.balance_cents).join(
         running, TenantEntry.id == running.c.entry_id
     ).outerjoin(provider_times, (TenantEntry.kind == "DEPOSIT") &
-        (func.upper(TenantEntry.reference) == provider_times.c.receipt)
-    ).order_by(sort_time.desc(), TenantEntry.id.desc()).offset(offset).limit(limit).all()
+        (func.upper(TenantEntry.reference) == provider_times.c.receipt))
+    if start_date:
+        query = query.filter(sort_time >= start_date.strftime("%Y%m%d") + "000000")
+    if end_date:
+        query = query.filter(sort_time <= end_date.strftime("%Y%m%d") + "235959")
+    rows = query.order_by(sort_time.desc(), TenantEntry.id.desc()).offset(offset).limit(limit).all()
     receipts = {entry.reference.upper() for entry, _ in rows if entry.kind == "DEPOSIT"}
     transactions = {}
     if receipts:
@@ -248,13 +254,13 @@ def create_tenant_router(get_db):
                  "status": x.status, "reason": x.reason, "created_at": x.created_at} for x in items]
 
     @router.get("/organizations/{org_id}/statement", dependencies=[Depends(admin)])
-    def organization_statement(org_id: int, limit: int = 51, offset: int = 0, db: Session = Depends(get_db)):
+    def organization_statement(org_id: int, limit: int = 51, offset: int = 0, start_date: date = None, end_date: date = None, db: Session = Depends(get_db)):
         if not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(422, "Invalid pagination")
         org = db.query(Organization).filter_by(id=org_id).first()
         if not org:
             raise HTTPException(404, "Organization not found")
-        entries = statement_entries(db, org_id, limit, offset)
+        entries = statement_entries(db, org_id, limit, offset, start_date, end_date)
         return {"organization": org_data(org), "available_cents": balance(db, org_id), "entries": entries}
 
     @router.get("/balance")
@@ -263,11 +269,11 @@ def create_tenant_router(get_db):
         return {"organization_id": org.id, "available_cents": balance(db, org.id), "currency": "KES"}
 
     @router.get("/ledger")
-    def ledger(limit: int = 50, offset: int = 0, auth=Depends(get_org), db: Session = Depends(get_db)):
+    def ledger(limit: int = 50, offset: int = 0, start_date: date = None, end_date: date = None, auth=Depends(get_org), db: Session = Depends(get_db)):
         if not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(422, "Invalid pagination")
         org, _ = auth
-        return statement_entries(db, org.id, limit, offset)
+        return statement_entries(db, org.id, limit, offset, start_date, end_date)
 
     @router.get("/deposits")
     def deposits(auth=Depends(get_org), db: Session = Depends(get_db)):

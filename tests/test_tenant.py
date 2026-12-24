@@ -165,3 +165,21 @@ class TenantTests(AppTests):
         second = self.client.get(url+'?limit=1&offset=1', headers=admin).json()['entries'][0]
         self.assertEqual((first['reference'], second['reference']), ('NEW', 'OLD'))
         self.assertEqual((first['balance_cents'], second['balance_cents']), (500, 700))
+
+    def test_statement_date_filter_uses_eat_and_preserves_running_balance(self):
+        from database import TenantEntry
+        from datetime import datetime
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'One', 'prefix': 'ONE'}).json()
+        self.session.add(Transaction(transaction_number='DATE1', trans_amount=5, first_name='', trans_time='20261224000000', account_reference='ONE100'))
+        self.session.add_all([TenantEntry(organization_id=org['id'], kind='PAYOUT_RELEASE', reference='old', amount_cents=100, created_at=datetime(2026,12,22,12)), TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='DATE1', amount_cents=500, created_at=datetime(2026,12,25,12)), TenantEntry(organization_id=org['id'], kind='PAYOUT_RELEASE', reference='late', amount_cents=200, created_at=datetime(2026,12,24,20,59,59)), TenantEntry(organization_id=org['id'], kind='PAYOUT_RELEASE', reference='next', amount_cents=300, created_at=datetime(2026,12,24,21,0,0))])
+        self.session.commit()
+        url = f"/v1/organizations/{org['id']}/statement?start_date=2026-12-24&end_date=2026-12-24"
+        result = self.client.get(url, headers=admin).json()
+        self.assertEqual([x['reference'] for x in result['entries']], ['late', 'DATE1'])
+        self.assertEqual([x['balance_cents'] for x in result['entries']], [800, 600])
+        self.assertEqual(result['available_cents'], 1100)
+        tenant = self.client.get('/v1/ledger?start_date=2026-12-24&end_date=2026-12-24', headers={'X-API-Key': org['c2b_api_key']}).json()
+        self.assertEqual([x['reference'] for x in tenant], ['late', 'DATE1'])
+        self.assertEqual(self.client.get(f"/v1/organizations/{org['id']}/statement?start_date=2026-12-25&end_date=2026-12-24", headers=admin).status_code, 422)
+        self.assertEqual(self.client.get(f"/v1/organizations/{org['id']}/statement?start_date=invalid", headers=admin).status_code, 422)

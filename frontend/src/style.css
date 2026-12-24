@@ -41,3 +41,5 @@ table{font-variant-numeric:tabular-nums}th{font-size:10px;letter-spacing:.075em;
 
 .statement-sheet{max-width:1400px;width:100%}.statement-pagination{max-width:1400px}.statement-table td{font-size:12px}.statement-table th{font-size:10px}
 @media(max-width:800px){.statement-sheet{overflow-x:auto}.statement-table{min-width:900px}}
+
+.statement-filters{display:flex;flex-wrap:wrap;align-items:end;gap:12px;max-width:1400px;margin:0 auto 14px}.statement-filters label{margin:0;min-width:165px}.statement-filters small{color:#71877a;padding-bottom:10px}.statement-toolbar,.statement-toolbar + .statement-filters + .print-hint{max-width:1400px}
