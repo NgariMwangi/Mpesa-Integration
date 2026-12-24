@@ -13,7 +13,7 @@ PostgreSQL initialization settings apply only when the volume is first created; 
 ### Run with Docker Compose
 
 1. Copy `.env.example` to `.env` if you do not already have one. Set `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `ADMIN_API_KEY`, plus the M-Pesa settings needed for your environment. Keep an existing production `.env` and database URL; copying the example over it would discard your configuration.
-2. Run `docker compose up -d --build`. Compose starts PostgreSQL, waits for it to become healthy, then starts the API and dashboard. The database uses the persistent `postgres-data` volume.
+2. Run `docker compose up -d --build`. Compose starts PostgreSQL, then the API and dashboard containers without health checks. PostgreSQL may need time to become ready; if the API starts too early, its restart policy will retry. The database uses the persistent `postgres-data` volume.
 3. On the host, open `http://127.0.0.1:3010` for the dashboard and `http://127.0.0.1:8010/docs` for API documentation. The dashboard port binds to localhost only. On a remote VPS, use an SSH tunnel such as `ssh -L 3010:127.0.0.1:3010 USER@VPS`, then open `http://127.0.0.1:3010` on your computer; configure HTTPS and access controls before exposing it publicly. The API is bound to port 8010 on all interfaces for existing deployments; protect it using your reverse proxy and firewall.
 4. Check service status with `docker compose ps` and logs with `docker compose logs --tail=100 fastapi-app frontend db`. Stop services with `docker compose stop`; do not use `docker compose down -v` unless you intend to delete database data.
 

@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import IntegrityError
@@ -48,16 +48,6 @@ def require_api_key(x_api_key: str = Header(default="")):
 
 
 app = FastAPI(title="M-Pesa Integration")
-
-
-@app.get("/health", tags=["Health"])
-def health(db: Session = Depends(get_db)):
-    try:
-        db.execute(text("SELECT 1"))
-    except Exception as exc:
-        logger.error("Database health check failed (%s)", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Database unavailable") from exc
-    return {"status": "ok"}
 
 
 @app.post("/stkpush", dependencies=[Depends(require_api_key)])
