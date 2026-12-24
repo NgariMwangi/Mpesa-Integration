@@ -129,3 +129,21 @@ class TenantTests(AppTests):
         result = {'Result': {'ResultCode': 0, 'ResultParameters': {'ResultParameter': [{'Key': 'ReceiptNo', 'Value': 'TEST456'}]}}}
         self.client.post('/resulturl', json=result)
         self.assertEqual(self.client.get('/v1/balance', headers={'X-API-Key': org['c2b_api_key']}).json()['available_cents'], 0)
+
+    def test_statement_running_balances_paginate_and_show_provider_time(self):
+        from database import TenantEntry
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'One', 'prefix': 'ONE'}).json()
+        self.session.add(Transaction(transaction_number='TIME123', trans_amount=5, first_name='', trans_time='20261224111719', account_reference='ONE100'))
+        self.session.add_all([TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='TIME123', amount_cents=500), TenantEntry(organization_id=org['id'], kind='PAYOUT_RESERVATION', reference='1', amount_cents=-200), TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='MISSING', amount_cents=100)])
+        self.session.commit()
+        url = f"/v1/organizations/{org['id']}/statement"
+        first = self.client.get(url + '?limit=1', headers=admin).json()['entries'][0]
+        second = self.client.get(url + '?limit=1&offset=1', headers=admin).json()['entries'][0]
+        third = self.client.get(url + '?limit=1&offset=2', headers=admin).json()['entries'][0]
+        self.assertEqual([first['balance_cents'], second['balance_cents'], third['balance_cents']], [400, 300, 500])
+        self.assertIsNone(first['transaction_at'])
+        self.assertEqual(third['transaction_at'], '2026-12-24T11:17:19+03:00')
+        tenant = self.client.get('/v1/ledger?limit=1&offset=2', headers={'X-API-Key': org['c2b_api_key']}).json()[0]
+        self.assertEqual(tenant['balance_cents'], 500)
+        self.assertEqual(tenant['transaction_at'], third['transaction_at'])

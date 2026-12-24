@@ -33,3 +33,5 @@ table{font-variant-numeric:tabular-nums}th{font-size:10px;letter-spacing:.075em;
 @media print{aside,header,.heading,.tariff-toolbar,.print-hint,.statement-pagination,.notice{display:none!important}.shell,.workspace,.content{display:block!important;width:100%!important;margin:0!important;padding:0!important}.print-sheet{position:static!important;width:100%;max-width:none;margin:0;padding:0;border:0;box-shadow:none}.statement-table td{padding:6px 7px;font-size:9px}.statement-table th{padding:7px;font-size:9px}.statement-sheet .sheet-notes{break-inside:avoid}.statement-sheet .sheet-top{break-after:avoid}}
 
 .review-reason{margin-top:8px;max-width:220px;color:#788d80;font-size:11px;line-height:1.4;white-space:normal}
+
+.statement-table th:nth-child(1){width:20%}.statement-table th:nth-child(2){width:18%}.statement-table th:nth-child(3){width:20%}.statement-table th:nth-child(4),.statement-table th:nth-child(5),.statement-table th:nth-child(6){width:14%;text-align:right}.statement-table td:nth-child(6){text-align:right;font-weight:650}.statement-table th,.statement-table td{padding-left:6px;padding-right:6px}

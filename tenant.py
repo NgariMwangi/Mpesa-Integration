@@ -3,6 +3,7 @@ import hashlib
 import os
 import secrets
 from decimal import Decimal, InvalidOperation
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -13,6 +14,36 @@ from sqlalchemy.orm import Session
 from typing_extensions import Annotated
 
 from database import Organization, FeeBand, TenantEntry, TenantDeposit, TenantPayout, Transaction, DepositCandidate
+
+
+def statement_entries(db, org_id, limit, offset):
+    # Calculate balances over the complete ledger before applying pagination.
+    running = db.query(TenantEntry.id.label("entry_id"),
+        func.sum(TenantEntry.amount_cents).over(order_by=TenantEntry.id).label("balance_cents")
+    ).filter(TenantEntry.organization_id == org_id).subquery()
+    rows = db.query(TenantEntry, running.c.balance_cents).join(
+        running, TenantEntry.id == running.c.entry_id
+    ).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
+    receipts = {entry.reference.upper() for entry, _ in rows if entry.kind == "DEPOSIT"}
+    times = {}
+    if receipts:
+        for transaction in db.query(Transaction).filter(func.upper(Transaction.transaction_number).in_(receipts)).all():
+            key = transaction.transaction_number.upper()
+            times.setdefault(key, []).append(transaction.trans_time)
+    result = []
+    for entry, running_balance in rows:
+        transaction_at = None
+        candidates = times.get(entry.reference.upper(), []) if entry.kind == "DEPOSIT" else []
+        if len(candidates) == 1:
+            try:
+                transaction_at = datetime.strptime(candidates[0], "%Y%m%d%H%M%S").replace(
+                    tzinfo=timezone(timedelta(hours=3))).isoformat()
+            except (ValueError, TypeError):
+                pass
+        result.append({"id": entry.id, "kind": entry.kind, "amount_cents": entry.amount_cents,
+                       "reference": entry.reference, "created_at": entry.created_at,
+                       "transaction_at": transaction_at, "balance_cents": int(running_balance)})
+    return result
 
 
 # Safaricom B2C registered-user business tariff, published tariff form, first table.
@@ -207,10 +238,8 @@ def create_tenant_router(get_db):
         org = db.query(Organization).filter_by(id=org_id).first()
         if not org:
             raise HTTPException(404, "Organization not found")
-        entries = db.query(TenantEntry).filter_by(organization_id=org_id).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
-        return {"organization": org_data(org), "available_cents": balance(db, org_id),
-                "entries": [{"id": e.id, "kind": e.kind, "amount_cents": e.amount_cents,
-                             "reference": e.reference, "created_at": e.created_at} for e in entries]}
+        entries = statement_entries(db, org_id, limit, offset)
+        return {"organization": org_data(org), "available_cents": balance(db, org_id), "entries": entries}
 
     @router.get("/balance")
     def get_balance(auth=Depends(get_org), db: Session = Depends(get_db)):
@@ -222,8 +251,7 @@ def create_tenant_router(get_db):
         if not 1 <= limit <= 100 or offset < 0:
             raise HTTPException(422, "Invalid pagination")
         org, _ = auth
-        entries = db.query(TenantEntry).filter_by(organization_id=org.id).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
-        return [{"id": e.id, "kind": e.kind, "amount_cents": e.amount_cents, "reference": e.reference, "created_at": e.created_at} for e in entries]
+        return statement_entries(db, org.id, limit, offset)
 
     @router.get("/deposits")
     def deposits(auth=Depends(get_org), db: Session = Depends(get_db)):
