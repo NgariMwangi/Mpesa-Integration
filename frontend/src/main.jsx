@@ -1,7 +1,8 @@
 import React, {useEffect, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {jsPDF} from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import html2canvas from 'html2canvas';
+import {flushSync} from 'react-dom';
 import './style.css';
 
 const kes = n => `KES ${(Number(n || 0) / 100).toLocaleString('en-KE', {minimumFractionDigits: 2})}`;
@@ -82,14 +83,31 @@ function App() {
       }
       const organization=role==='admin'?orgs.find(o=>String(o.id)===statementOrg):me;
       const doc=new jsPDF({orientation:'landscape',unit:'mm',format:'a4'});
-      doc.setFontSize(18);doc.text('Account statement',14,16);
-      doc.setFontSize(10);doc.text(`${organization?.name || 'Organization'} - ${organization?.prefix || '-'}   |   Generated ${new Date().toLocaleString('en-KE',{timeZone:'Africa/Nairobi'})} EAT`,14,23);
-      doc.text(`Current available balance: ${statementBalance===null?'-':kes(statementBalance)}`,14,29);
-      autoTable(doc,{startY:34,head:[['Date and time (EAT)','Description','Reference','Full name','Phone number','Credit','Debit','Balance']],
-        body:entries.map(e=>[formatStatementDate(e.transaction_at || (e.kind==='DEPOSIT'?null:e.created_at)),statementLabel(e.kind),e.reference,e.full_name||'-',e.phone_number||'-',e.amount_cents>0?kes(e.amount_cents):'-',e.amount_cents<0?kes(-e.amount_cents):'-',e.balance_cents==null?'-':kes(e.balance_cents)]),
-        styles:{fontSize:7,cellPadding:2,overflow:'linebreak'},headStyles:{fillColor:[33,86,56]},columnStyles:{5:{halign:'right'},6:{halign:'right'},7:{halign:'right'}},
-        didDrawPage:data=>{doc.setFontSize(8);doc.text(`Page ${data.pageNumber} - Balances follow ledger posting order.`,14,doc.internal.pageSize.getHeight()-8)}
-      });
+      const container=document.createElement('div');
+      container.style.cssText='position:fixed;left:-10000px;top:0;width:1400px;pointer-events:none;background:white;';
+      document.body.appendChild(container);
+      const root=createRoot(container);
+      try{
+        if(document.fonts?.ready)await document.fonts.ready;
+        const rowsPerPage=16;
+        const pageCount=Math.max(1,Math.ceil(entries.length/rowsPerPage));
+        for(let pageIndex=0;pageIndex<pageCount;pageIndex++){
+          const pageEntries=entries.slice(pageIndex*rowsPerPage,(pageIndex+1)*rowsPerPage);
+          flushSync(()=>root.render(<StatementSheet entries={pageEntries} organization={organization} available={statementBalance} pageNumber={pageIndex} loading={false}/>));
+          const sheet=container.querySelector('.statement-sheet');
+          const canvas=await html2canvas(sheet,{backgroundColor:'#ffffff',scale:2,logging:false,windowWidth:1600});
+          const margin=8;
+          const maxWidth=doc.internal.pageSize.getWidth()-margin*2;
+          const maxHeight=doc.internal.pageSize.getHeight()-margin*2;
+          const scale=Math.min(maxWidth/canvas.width,maxHeight/canvas.height);
+          const width=canvas.width*scale, height=canvas.height*scale;
+          if(pageIndex)doc.addPage();
+          doc.addImage(canvas.toDataURL('image/png'),'PNG',margin,margin,width,height);
+        }
+      }finally{
+        root.unmount();
+        container.remove();
+      }
       const safeName=(organization?.name || 'organization').replace(/[^a-z0-9_-]+/gi,'-').replace(/^-+|-+$/g,'') || 'organization';
       doc.save(`${safeName}-statement.pdf`);
     });
