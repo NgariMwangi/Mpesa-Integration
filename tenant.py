@@ -8,7 +8,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, StringConstraints
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from typing_extensions import Annotated
@@ -21,9 +21,22 @@ def statement_entries(db, org_id, limit, offset):
     running = db.query(TenantEntry.id.label("entry_id"),
         func.sum(TenantEntry.amount_cents).over(order_by=TenantEntry.id).label("balance_cents")
     ).filter(TenantEntry.organization_id == org_id).subquery()
+    provider_times = db.query(func.upper(Transaction.transaction_number).label("receipt"),
+        func.count(Transaction.id).label("matches"), func.max(Transaction.trans_time).label("trans_time")
+    ).group_by(func.upper(Transaction.transaction_number)).subquery()
+    if db.bind.dialect.name == "sqlite":
+        posted_at = func.strftime("%Y%m%d%H%M%S", func.datetime(TenantEntry.created_at, "+3 hours"))
+    else:
+        posted_at = func.to_char(TenantEntry.created_at + timedelta(hours=3), "YYYYMMDDHH24MISS")
+    sort_time = case((
+        (TenantEntry.kind == "DEPOSIT") & (provider_times.c.matches == 1) &
+        (func.length(provider_times.c.trans_time) == 14), provider_times.c.trans_time
+    ), else_=posted_at)
     rows = db.query(TenantEntry, running.c.balance_cents).join(
         running, TenantEntry.id == running.c.entry_id
-    ).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
+    ).outerjoin(provider_times, (TenantEntry.kind == "DEPOSIT") &
+        (func.upper(TenantEntry.reference) == provider_times.c.receipt)
+    ).order_by(sort_time.desc(), TenantEntry.id.desc()).offset(offset).limit(limit).all()
     receipts = {entry.reference.upper() for entry, _ in rows if entry.kind == "DEPOSIT"}
     transactions = {}
     if receipts:

@@ -151,3 +151,17 @@ class TenantTests(AppTests):
         self.assertEqual((tenant['full_name'], tenant['phone_number']), ('Jane Doe', '254700000000'))
         self.assertEqual(tenant['balance_cents'], 500)
         self.assertEqual(tenant['transaction_at'], third['transaction_at'])
+
+    def test_statement_orders_by_payment_time_across_pages(self):
+        from database import TenantEntry
+        from datetime import datetime
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'One', 'prefix': 'ONE'}).json()
+        self.session.add_all([Transaction(transaction_number='NEW', trans_amount=5, first_name='', trans_time='20261224120000', account_reference='ONE100'), Transaction(transaction_number='OLD', trans_amount=2, first_name='', trans_time='20261223120000', account_reference='ONE100')])
+        self.session.add_all([TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='NEW', amount_cents=500, created_at=datetime(2026,12,24,10)), TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='OLD', amount_cents=200, created_at=datetime(2026,12,24,11))])
+        self.session.commit()
+        url = f"/v1/organizations/{org['id']}/statement"
+        first = self.client.get(url+'?limit=1', headers=admin).json()['entries'][0]
+        second = self.client.get(url+'?limit=1&offset=1', headers=admin).json()['entries'][0]
+        self.assertEqual((first['reference'], second['reference']), ('NEW', 'OLD'))
+        self.assertEqual((first['balance_cents'], second['balance_cents']), (500, 700))
