@@ -25,24 +25,27 @@ def statement_entries(db, org_id, limit, offset):
         running, TenantEntry.id == running.c.entry_id
     ).order_by(TenantEntry.id.desc()).offset(offset).limit(limit).all()
     receipts = {entry.reference.upper() for entry, _ in rows if entry.kind == "DEPOSIT"}
-    times = {}
+    transactions = {}
     if receipts:
         for transaction in db.query(Transaction).filter(func.upper(Transaction.transaction_number).in_(receipts)).all():
             key = transaction.transaction_number.upper()
-            times.setdefault(key, []).append(transaction.trans_time)
+            transactions.setdefault(key, []).append(transaction)
     result = []
     for entry, running_balance in rows:
         transaction_at = None
-        candidates = times.get(entry.reference.upper(), []) if entry.kind == "DEPOSIT" else []
-        if len(candidates) == 1:
+        candidates = transactions.get(entry.reference.upper(), []) if entry.kind == "DEPOSIT" else []
+        transaction = candidates[0] if len(candidates) == 1 else None
+        if transaction:
             try:
-                transaction_at = datetime.strptime(candidates[0], "%Y%m%d%H%M%S").replace(
+                transaction_at = datetime.strptime(transaction.trans_time, "%Y%m%d%H%M%S").replace(
                     tzinfo=timezone(timedelta(hours=3))).isoformat()
             except (ValueError, TypeError):
                 pass
         result.append({"id": entry.id, "kind": entry.kind, "amount_cents": entry.amount_cents,
                        "reference": entry.reference, "created_at": entry.created_at,
-                       "transaction_at": transaction_at, "balance_cents": int(running_balance)})
+                       "transaction_at": transaction_at, "balance_cents": int(running_balance),
+                       "full_name": transaction.full_name if transaction else None,
+                       "phone_number": transaction.phone_number if transaction else None})
     return result
 
 

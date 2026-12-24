@@ -134,7 +134,7 @@ class TenantTests(AppTests):
         from database import TenantEntry
         admin = {'X-Admin-Key': 'admin-test'}
         org = self.client.post('/v1/organizations', headers=admin, json={'name': 'One', 'prefix': 'ONE'}).json()
-        self.session.add(Transaction(transaction_number='TIME123', trans_amount=5, first_name='', trans_time='20261224111719', account_reference='ONE100'))
+        self.session.add(Transaction(transaction_number='TIME123', trans_amount=5, first_name='Jane', full_name='Jane Doe', phone_number='254700000000', trans_time='20261224111719', account_reference='ONE100'))
         self.session.add_all([TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='TIME123', amount_cents=500), TenantEntry(organization_id=org['id'], kind='PAYOUT_RESERVATION', reference='1', amount_cents=-200), TenantEntry(organization_id=org['id'], kind='DEPOSIT', reference='MISSING', amount_cents=100)])
         self.session.commit()
         url = f"/v1/organizations/{org['id']}/statement"
@@ -144,6 +144,10 @@ class TenantTests(AppTests):
         self.assertEqual([first['balance_cents'], second['balance_cents'], third['balance_cents']], [400, 300, 500])
         self.assertIsNone(first['transaction_at'])
         self.assertEqual(third['transaction_at'], '2026-12-24T11:17:19+03:00')
+        self.assertEqual((third['full_name'], third['phone_number']), ('Jane Doe', '254700000000'))
+        self.assertIsNone(first['full_name'])
+        self.assertIsNone(first['phone_number'])
         tenant = self.client.get('/v1/ledger?limit=1&offset=2', headers={'X-API-Key': org['c2b_api_key']}).json()[0]
+        self.assertEqual((tenant['full_name'], tenant['phone_number']), ('Jane Doe', '254700000000'))
         self.assertEqual(tenant['balance_cents'], 500)
         self.assertEqual(tenant['transaction_at'], third['transaction_at'])
