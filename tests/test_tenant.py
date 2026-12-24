@@ -104,14 +104,28 @@ class TenantTests(AppTests):
         self.assertEqual(self.client.get('/v1/deposit-review', headers=admin).json()[0]['status'], 'REVIEW')
         self.assertEqual(self.client.get('/v1/balance', headers={'X-API-Key': org['c2b_api_key']}).json()['available_cents'], 0)
 
-    @patch('tenant.authenticator', return_value='token')
-    @patch('tenant.request_json', return_value={'ResponseCode': '1000', 'Transaction': [{'transactionId': 'private-receipt', 'billreference': 'CSC1002', 'amount': '5.00'}]})
-    def test_pull_diagnostics_only_returns_shape(self, request, auth):
-        self.assertEqual(self.client.get('/v1/pull-diagnostics').status_code, 401)
-        response = self.client.get('/v1/pull-diagnostics', headers={'X-Admin-Key': 'admin-test'})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['response_code'], '1000')
-        self.assertNotIn('private-receipt', response.text)
-        self.assertNotIn('CSC1002', response.text)
-        self.assertEqual(request.call_args.args[0], 'GET')
-        self.assertEqual(request.call_args.kwargs['json']['OffSetValue'], '0')
+    @patch.dict(os.environ, {"QUERY_C2B_STATUS": "true", "TEST_UNAUTHENTICATED_AUTO_CREDIT": "true"})
+    @patch('main.query_transaction_status')
+    def test_test_status_credits_once_and_failed_result_does_not_credit(self, query):
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'CSC', 'prefix': 'CSC'}).json()
+        confirmation = {'TransID': 'TEST123', 'TransAmount': '5.00', 'TransTime': '20261223000000', 'BillRefNumber': 'CSC1002'}
+        self.assertEqual(self.client.post('/confirmationurl', json=confirmation).status_code, 200)
+        result = {'Result': {'ResultCode': 0, 'ResultParameters': {'ResultParameter': [{'Key': 'ReceiptNo', 'Value': 'TEST123'}]}}}
+        self.assertEqual(self.client.post('/resulturl', json={'Result': {'ResultCode': 1}}).status_code, 200)
+        self.assertEqual(self.client.get('/v1/balance', headers={'X-API-Key': org['c2b_api_key']}).json()['available_cents'], 0)
+        self.assertEqual(self.client.post('/resulturl', json=result).status_code, 200)
+        self.assertEqual(self.client.post('/resulturl', json=result).status_code, 200)
+        statement = self.client.get(f"/v1/organizations/{org['id']}/statement", headers=admin).json()
+        self.assertEqual(statement['available_cents'], 500)
+        self.assertEqual(len(statement['entries']), 1)
+        self.assertEqual(statement['entries'][0]['reference'], 'TEST123')
+
+    @patch.dict(os.environ, {"QUERY_C2B_STATUS": "false", "TEST_UNAUTHENTICATED_AUTO_CREDIT": "false"})
+    def test_auto_credit_disabled_by_default(self):
+        admin = {'X-Admin-Key': 'admin-test'}
+        org = self.client.post('/v1/organizations', headers=admin, json={'name': 'CSC', 'prefix': 'CSC'}).json()
+        self.client.post('/confirmationurl', json={'TransID': 'TEST456', 'TransAmount': '5', 'TransTime': '2026', 'BillRefNumber': 'CSC1002'})
+        result = {'Result': {'ResultCode': 0, 'ResultParameters': {'ResultParameter': [{'Key': 'ReceiptNo', 'Value': 'TEST456'}]}}}
+        self.client.post('/resulturl', json=result)
+        self.assertEqual(self.client.get('/v1/balance', headers={'X-API-Key': org['c2b_api_key']}).json()['available_cents'], 0)

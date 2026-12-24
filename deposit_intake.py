@@ -2,7 +2,8 @@
 import re
 from decimal import Decimal, InvalidOperation
 from sqlalchemy.exc import IntegrityError
-from database import DepositCandidate, Organization, TenantDeposit
+from sqlalchemy import func
+from database import DepositCandidate, Organization, TenantDeposit, TenantEntry
 
 
 def record_candidate(db, body):
@@ -53,3 +54,39 @@ def record_candidate(db, body):
         if db.query(DepositCandidate).filter_by(receipt=receipt).first() is None:
             raise
         record_candidate(db, body)
+
+
+def credit_test_status_result(db, receipt):
+    """Testing only: a successful, unauthenticated status callback triggers credit."""
+    if not isinstance(receipt, str) or not re.fullmatch(r"[A-Za-z0-9]{1,128}", receipt):
+        return
+    receipt = receipt.upper()
+    candidate = db.query(DepositCandidate).filter_by(receipt=receipt).with_for_update().first()
+    if not candidate or candidate.status != "PENDING" or not candidate.organization_id or not candidate.amount_cents:
+        return
+    org = db.query(Organization).filter_by(id=candidate.organization_id).with_for_update().first()
+    matches = [item for item in db.query(Organization).all()
+               if candidate.account_reference.startswith(item.prefix)
+               and len(candidate.account_reference) > len(item.prefix)
+               and candidate.account_reference[len(item.prefix):].lstrip("-")]
+    if not org or len(matches) != 1 or matches[0].id != org.id:
+        candidate.status, candidate.reason = "REVIEW", "Unmatched or ambiguous organization reference"
+        db.commit()
+        return
+    existing = db.query(TenantDeposit).filter(func.upper(TenantDeposit.receipt) == receipt).first()
+    if existing:
+        if existing.organization_id == org.id and existing.amount_cents == candidate.amount_cents:
+            candidate.status, candidate.reason = "CREDITED", None
+        else:
+            candidate.status, candidate.reason = "REVIEW", "Receipt already assigned to another deposit"
+        db.commit()
+        return
+    db.add(TenantDeposit(organization_id=org.id, receipt=receipt, amount_cents=candidate.amount_cents,
+                         account_reference=candidate.account_reference, status="TEST_UNVERIFIED"))
+    db.add(TenantEntry(organization_id=org.id, kind="DEPOSIT", amount_cents=candidate.amount_cents, reference=receipt))
+    candidate.status, candidate.reason = "CREDITED", None
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise

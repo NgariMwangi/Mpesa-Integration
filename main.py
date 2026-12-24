@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from database import Base, StkPushTransaction, Transaction, B2CPayout, BalanceQuery
 from query import query_transaction_status
-from deposit_intake import record_candidate
+from deposit_intake import record_candidate, credit_test_status_result
 from schema import STKPushPayload, B2CPayoutPayload
 from utils import authenticator, base_url, callback_url, generate_password, get_timestamp, request_json, required_setting
 
@@ -135,11 +135,6 @@ async def confirmation_url(request: Request, db: Session = Depends(get_db)):
                            full_name=full_name, phone_number=phone,
                            trans_time=str(trans_time), account_reference=reference))
         db.commit()
-        if os.getenv("QUERY_C2B_STATUS", "false").lower() == "true":
-            try:
-                query_transaction_status(trans_id)
-            except Exception:
-                logger.exception("Transaction status query failed")
     else:
         # A repeated confirmation can fill in missing details without overwriting enriched data.
         if not existing.full_name and full_name:
@@ -148,6 +143,11 @@ async def confirmation_url(request: Request, db: Session = Depends(get_db)):
             existing.phone_number = phone
         db.commit()
     record_candidate(db, body)
+    if not existing and os.getenv("QUERY_C2B_STATUS", "false").lower() == "true":
+        try:
+            query_transaction_status(trans_id)
+        except Exception:
+            logger.exception("Transaction status query failed")
     return {"ResultCode": 0, "ResultDesc": "Accepted"}
 
 
@@ -157,6 +157,8 @@ async def result_url(request: Request, db: Session = Depends(get_db)):
         result = (await request.json())["Result"]
         if result["ResultCode"] == 0:
             values = {item["Key"]: item.get("Value") for item in result["ResultParameters"]["ResultParameter"]}
+            if os.getenv("TEST_UNAUTHENTICATED_AUTO_CREDIT", "false").lower() == "true":
+                credit_test_status_result(db, values.get("ReceiptNo"))
             transaction = db.query(Transaction).filter_by(transaction_number=values.get("ReceiptNo")).first()
             party = values.get("DebitPartyName") or ""
             if transaction and " - " in party:
