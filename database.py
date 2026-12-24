@@ -122,7 +122,7 @@ class TenantPayout(Base):
 
 
 class DepositCandidate(Base):
-    """Untrusted payment notification; never itself an authorization to credit funds."""
+    """Untrusted payment notification; never itself an authorization to credit  funds."""
     __tablename__ = "deposit_candidates"
     id = Column(Integer, primary_key=True)
     receipt = Column(String(128), unique=True, nullable=False, index=True)
